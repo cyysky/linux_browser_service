@@ -53,6 +53,29 @@
   @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
   .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .panel h2 { margin: 0; padding: 9px 12px; font-size: 13px; font-weight: 600; background: var(--panel-2); border-bottom: 1px solid var(--line); color: var(--dim); }
+
+  /* Live screen spans both columns: it is the one panel you actually watch. */
+  .live { grid-column: 1 / -1; }
+  .live h2 { display: flex; align-items: center; gap: 8px; }
+  .live h2 select {
+    font: inherit; font-size: 12px; max-width: 22rem;
+    background: var(--panel); color: inherit; border: 1px solid var(--line);
+    border-radius: 5px; padding: 2px 4px;
+  }
+  .live-wrap { position: relative; background: #0b0d10; min-height: 240px; }
+  /* The height must not depend on the image having loaded: a frame arriving
+     mid-measurement used to collapse the box to the alt-text line, which threw
+     off the click mapping. aspect-ratio pins the box to the viewport shape. */
+  .live-wrap img {
+    display: block; width: 100%; height: auto; cursor: crosshair;
+    aspect-ratio: 16 / 10; object-fit: fill; background: #0b0d10;
+  }
+  .live-wrap .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 1.5rem; }
+  /* The placeholder must never eat clicks once a frame is on screen: it is a
+     full-bleed overlay, so leaving it hit-testable makes the image unreachable
+     (elementFromPoint returns the overlay, and the click handler never runs). */
+  .live-wrap .empty.gone { display: none; }
+  .live-wrap img { position: relative; z-index: 1; }
   .tab { display: flex; gap: 10px; align-items: flex-start; padding: 9px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
   .tab:last-child { border-bottom: 0; }
   .tab:hover { background: #1b1f27; }
@@ -103,6 +126,24 @@
   <section class="panel">
     <h2 id="detail-title">Tab detail</h2>
     <div class="detail" id="detail"><div class="empty">Select a tab to inspect what it loaded.</div></div>
+  </section>
+
+  <section class="panel live" id="live-panel">
+    <h2>
+      Live screen
+      <span class="pill" id="live-state" style="margin-left:auto">off</span>
+      <span style="flex:1"></span>
+      <select id="live-tab" title="Which tab to mirror"></select>
+      <button id="live-start">Start</button>
+      <button id="live-stop">Stop</button>
+      <a href="/vnc.html" target="_blank" rel="noopener"><button type="button">Desktop (VNC)</button></a>
+    </h2>
+    <div class="live-wrap">
+      <img id="live-img" alt="live screen" />
+      <div class="empty" id="live-hint">
+        Mirror a tab as it renders, and click or type straight into it.
+      </div>
+    </div>
   </section>
 </main>
 
@@ -170,6 +211,7 @@ async function loadTabs() {
   renderTabs();
   if (state.selected && !state.tabs.some((t) => t.id === state.selected)) state.selected = null;
   renderDetail();
+  if (typeof liveFill === "function") liveFill();
 }
 
 function renderTabs() {
@@ -383,6 +425,205 @@ function connectEvents() {
 setInterval(() => { if ($("auto").checked) run(() => loadTabs(), true); }, 5000);
 run(() => Promise.all([loadHealth(), loadTabs()]));
 connectEvents();
+
+// ---------------------------------------------------------------------------
+// Live screen
+//
+// Two independent viewers, because they answer different questions:
+//   * the screencast below mirrors one tab through CDP and accepts synthetic
+//     clicks/keys, so it works headless and needs no X server;
+//   * /vnc.html shows the real framebuffer over RFB, which is what you want
+//     when the thing you are debugging is Chrome's own UI or a native dialog.
+// ---------------------------------------------------------------------------
+const live = { ws: null, targetId: null, sessionId: null, box: null, nextId: 1, pending: new Map() };
+
+function liveState(text, kind) {
+  const el = $("live-state");
+  el.textContent = text;
+  el.style.color = kind === "ok" ? "#6ee7a0" : kind === "bad" ? "#ff9a9a" : "";
+}
+
+function liveSend(method, params, sessionId) {
+  if (!live.ws || live.ws.readyState !== 1) throw new Error("screencast socket is closed");
+  const id = live.nextId++;
+  const msg = { id, method, params: params || {} };
+  if (sessionId || live.sessionId) msg.sessionId = sessionId || live.sessionId;
+  live.ws.send(JSON.stringify(msg));
+  return id;
+}
+
+async function liveStart() {
+  if (live.ws) return;
+  const tabId = $("live-tab").value;
+  if (!tabId) { toast("no tab selected", true); return; }
+  if (!state.token) { toast("token required: click Token", true); return; }
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = proto + "//" + location.host + "/pw?token=" + encodeURIComponent(state.token);
+  liveState("connecting", "");
+  live.targetId = tabId;
+
+  const ws = new WebSocket(url);
+  live.ws = ws;
+
+  ws.onmessage = (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.id && live.pending.has(msg.id)) {
+      const { resolve, reject } = live.pending.get(msg.id);
+      live.pending.delete(msg.id);
+      msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+      return;
+    }
+    if (msg.method === "Page.screencastFrame") {
+      const { data, sessionId, metadata } = msg.params;
+      $("live-img").src = "data:image/" + (metadata.format || "jpeg") + ";base64," + data;
+      $("live-hint").classList.add("gone");
+      // metadata.deviceWidth/Height describe the *window*, not the page
+      // viewport, so they are the wrong denominator for input coordinates.
+      // live.box is filled from Page.getLayoutMetrics instead.
+      liveSend("Page.screencastFrameAck", { sessionId }, msg.sessionId);
+    }
+  };
+
+  ws.onerror = () => liveState("socket error", "bad");
+  ws.onclose = () => {
+    liveState("off", "");
+    live.ws = null; live.sessionId = null;
+  };
+
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    setTimeout(() => reject(new Error("screencast socket timed out")), 10000);
+  }).catch((err) => { liveState(err.message, "bad"); throw err; });
+
+  // One session per tab, so screencast events carry the right sessionId back.
+  const attached = await liveCmd("Target.attachToTarget", { targetId: tabId, flatten: true });
+  live.sessionId = attached.sessionId;
+  await liveCmd("Page.enable", {});
+  await liveRefreshBox();
+  await liveCmd("Page.startScreencast", {
+    // everyNthFrame:1 makes the browser render and encode every single frame,
+    // which starves the same browser process that has to answer our input
+    // events - clicks then sit unanswered for seconds. Throttling keeps input
+    // responsive and is plenty for a human watching.
+    format: "jpeg", quality: 55, maxWidth: 1280, maxHeight: 900, everyNthFrame: 3,
+  });
+  liveState("live", "ok");
+}
+
+// Authoritative viewport size for mapping image clicks to page coordinates.
+async function liveRefreshBox() {
+  try {
+    const m = await liveCmd("Page.getLayoutMetrics", {});
+    const v = m.cssLayoutViewport || m.layoutViewport;
+    if (v && v.clientWidth && v.clientHeight) {
+      live.box = { w: v.clientWidth, h: v.clientHeight };
+    }
+  } catch { /* keep the previous box */ }
+}
+
+function liveCmd(method, params) {
+  // Register the waiter BEFORE sending: a fast reply can land between send()
+  // and the promise registration, and then nothing ever resolves it.
+  let id;
+  const p = new Promise((resolve, reject) => {
+    id = liveSend(method, params);
+    live.pending.set(id, { resolve, reject });
+    setTimeout(() => {
+      if (live.pending.delete(id)) reject(new Error(method + " timed out"));
+    }, 15000);
+  });
+  return p;
+}
+
+async function liveStop() {
+  if (!live.ws) return;
+  try { await liveCmd("Page.stopScreencast", {}); } catch {}
+  try { live.ws.close(); } catch {}
+  live.ws = null; live.sessionId = null;
+  $("live-img").removeAttribute("src");
+  $("live-hint").classList.remove("gone");
+  liveState("off", "");
+}
+
+// Map a click in the scaled <img> back to page coordinates.
+//
+// The screencast frame is the *viewport* rendered at (possibly) reduced size,
+// while the <img> is then stretched by CSS. Both scalings have to be undone:
+// first image pixels -> viewport pixels via the frame's own aspect, then
+// viewport pixels -> CSS pixels, which is 1:1 because Chrome renders CSS px
+// at deviceScaleFactor 1 on this Xvfb display.
+$("live-img").onclick = async (ev) => {
+  if (!live.ws || !live.box) return;
+  const rect = ev.currentTarget.getBoundingClientRect();
+  // object-fit: fill stretches the frame across the whole element, so the
+  // element rect IS the picture rect and a plain 0..1 ratio is correct.
+  // (contain would letterbox, and then naturalWidth is the only way to find
+  // the picture rect - which is 0 until the first frame decodes.)
+  const fx = (ev.clientX - rect.left) / rect.width;
+  const fy = (ev.clientY - rect.top) / rect.height;
+  if (fx < 0 || fy < 0 || fx > 1 || fy > 1) return;
+  // Re-read the viewport on every click: the tab may have been resized,
+  // scrolled or zoomed since the last frame, and a stale denominator sends
+  // the click to the wrong element.
+  await liveRefreshBox();
+  const x = Math.round(fx * live.box.w);
+  const y = Math.round(fy * live.box.h);
+  try {
+    // Chrome defers synthetic input to a *background* tab by a fixed 5s per
+    // event, so a click would take 15s and feel broken. Activating the target
+    // first makes it immediate. This also means the mirrored tab becomes the
+    // visible one, which is what someone clicking on a live view expects.
+    await liveCmd("Target.activateTarget", { targetId: live.targetId });
+    // A move first: some pages ignore a press that lands without hover state.
+    await liveCmd("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await liveCmd("Input.dispatchMouseEvent", {
+      type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1,
+    });
+    await liveCmd("Input.dispatchMouseEvent", {
+      type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1,
+    });
+  } catch (err) {
+    console.error("[live] input dispatch failed", err);
+    toast("input failed: " + err.message, true);
+  }
+};
+
+$("live-img").onkeydown = async (ev) => {
+  if (!live.ws) return;
+  ev.preventDefault();
+  try {
+    // Same 5s-per-event background deferral as the mouse path.
+    await liveCmd("Target.activateTarget", { targetId: live.targetId });
+    const base = { key: ev.key, code: ev.code, windowsVirtualKeyCode: ev.keyCode };
+    await liveCmd("Input.dispatchKeyEvent", { type: "keyDown", ...base });
+    await liveCmd("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  } catch (err) {
+    console.error("[live] key dispatch failed", err);
+  }
+};
+$("live-img").tabIndex = 0;
+
+$("live-start").onclick = () => run(() => liveStart());
+$("live-stop").onclick = () => liveStop();
+
+// Keep the tab picker in sync without stomping the user's selection.
+function liveFill() {
+  const sel = $("live-tab");
+  const prev = sel.value;
+  sel.innerHTML = "";
+  for (const t of state.tabs) {
+    if (t.type !== "page") continue;
+    const opt = document.createElement("option");
+    opt.value = t.id;
+    opt.textContent = (t.title || t.url || t.id).slice(0, 70);
+    sel.appendChild(opt);
+  }
+  if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+}
+setInterval(liveFill, 5000);
+liveFill();
 </script>
 </body>
 </html>

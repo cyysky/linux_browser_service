@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desktop &middot; x11vnc</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #14161a; color: #e6e8eb;
+  }
+  header {
+    display: flex; align-items: center; gap: .6rem; flex-wrap: wrap;
+    padding: .55rem .8rem; background: #1c1f25;
+    border-bottom: 1px solid #2b2f38;
+  }
+  h1 { margin: 0; font-size: .95rem; font-weight: 600; letter-spacing: .01em; }
+  .pill {
+    padding: .1rem .5rem; border-radius: 999px; font-size: .75rem;
+    background: #262b33; color: #a8b0bd; border: 1px solid #333944;
+  }
+  .pill.ok   { background: #12351f; color: #6ee7a0; border-color: #1d5634; }
+  .pill.bad  { background: #3a1717; color: #ff9a9a; border-color: #5c2323; }
+  .grow { flex: 1; }
+  button {
+    font: inherit; font-size: .8rem; padding: .28rem .65rem; cursor: pointer;
+    border-radius: 6px; border: 1px solid #3a4150; background: #262b33; color: #dfe3e9;
+  }
+  button:hover { background: #303743; }
+  button.primary { background: #2b5fd9; border-color: #3b6fe8; color: #fff; }
+  button.primary:hover { background: #3a6ee6; }
+  #stage {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    background: #0e1013; overflow: hidden; position: relative;
+  }
+  #screen { width: 100%; height: 100%; }
+  #hint {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: .7rem; text-align: center;
+    color: #98a2b3; padding: 2rem;
+  }
+  #hint.hide { display: none; }
+  #hint code { color: #cfd6e2; background: #1c1f25; padding: .12rem .35rem; border-radius: 4px; }
+  .err { color: #ff9a9a; max-width: 44rem; word-break: break-word; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Desktop &middot; x11vnc</h1>
+  <span class="pill" id="status">idle</span>
+  <span class="pill" id="target">-</span>
+  <span class="grow"></span>
+  <button id="connect" class="primary">Connect</button>
+  <button id="disconnect">Disconnect</button>
+  <button id="fit" title="Scale the framebuffer to the window">Fit</button>
+  <button id="full">Fullscreen</button>
+</header>
+
+<div id="stage">
+  <div id="screen"></div>
+  <div id="hint">
+    <div>Live view of the X display behind Chrome (<code>:95</code>).</div>
+    <div>Click <strong>Connect</strong> to attach. Keyboard and mouse are forwarded.</div>
+  </div>
+</div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+
+// The token is the same one the dashboard uses; reuse it so a browser that has
+// already unlocked / does not ask twice.
+const TOKEN = new URLSearchParams(location.search).get("token")
+  || localStorage.getItem("cdpManageToken") || "";
+
+let rfb = null;
+let RFB = null;
+
+function setStatus(text, kind) {
+  const el = $("status");
+  el.textContent = text;
+  el.className = "pill" + (kind ? " " + kind : "");
+}
+
+function hint(html) {
+  const el = $("hint");
+  if (!html) { el.classList.add("hide"); return; }
+  el.classList.remove("hide");
+  el.innerHTML = html;
+}
+
+async function meta() {
+  const res = await fetch("/api/stream", {
+    headers: TOKEN ? { authorization: "Bearer " + TOKEN } : {},
+  });
+  if (res.status === 401) throw new Error("token rejected - open the dashboard and set the token first");
+  if (!res.ok) throw new Error("meta failed: HTTP " + res.status);
+  return res.json();
+}
+
+async function connect() {
+  try {
+    setStatus("loading client", "");
+    hint("Loading noVNC client&hellip;");
+
+    if (!RFB) {
+      RFB = (await import("/novnc/core/rfb.js")).default;
+    }
+    const info = await meta();
+    $("target").textContent = info.vncTarget;
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = proto + "//" + location.host + info.vncPath
+      + "?token=" + encodeURIComponent(TOKEN);
+
+    rfb = new RFB($("screen"), url, {
+      wsProtocols: ["binary"],
+      shared: true,
+      viewOnly: false,
+      clipViewport: false,
+      scaleViewport: true,
+      resizeSession: false,
+      showDotCursor: true,
+      background: "#0e1013",
+    });
+
+    rfb.addEventListener("connect", () => {
+      setStatus("connected", "ok");
+      hint(null);
+      $("disconnect").disabled = false;
+      $("connect").disabled = true;
+    });
+    rfb.addEventListener("disconnect", (e) => {
+      setStatus(e.detail && e.detail.clean ? "disconnected" : "disconnected", "bad");
+      $("connect").disabled = false;
+      $("disconnect").disabled = true;
+      rfb = null;
+    });
+    rfb.addEventListener("credentialsrequired", () => {
+      // x11vnc runs -nopw behind loopback; nothing to send.
+      rfb.sendCredentials({ password: "" });
+    });
+    rfb.addEventListener("securityfailure", (e) => {
+      setStatus("security failure", "bad");
+      hint('<div class="err">VNC security handshake failed: '
+        + (e.detail && e.detail.reason ? e.detail.reason : "unknown") + "</div>");
+    });
+  } catch (err) {
+    setStatus("error", "bad");
+    hint('<div class="err">' + String(err.message || err) + "</div>");
+    $("connect").disabled = false;
+  }
+}
+
+function disconnect() {
+  if (rfb) rfb.disconnect();
+}
+
+$("connect").onclick = connect;
+$("disconnect").onclick = disconnect;
+$("fit").onclick = () => {
+  // Toggle 1:1 vs scaled without reconnecting.
+  const el = $("screen");
+  const on = el.style.width !== "100%";
+  el.style.width = on ? "100%" : "auto";
+  el.style.height = on ? "100%" : "auto";
+};
+$("full").onclick = () => {
+  const stage = $("stage");
+  if (document.fullscreenElement) document.exitFullscreen();
+  else stage.requestFullscreen && stage.requestFullscreen();
+};
+
+$("disconnect").disabled = true;
+if (!TOKEN) hint('No token in localStorage. Open <code>/</code>, click <strong>Token</strong>, then reload this page.');
+</script>
+</body>
+</html>

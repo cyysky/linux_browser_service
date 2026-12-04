@@ -166,6 +166,53 @@ The tab cap and LRU tracking apply to tabs opened through `/api/tabs`; pages a
 Playwright client creates directly bypass them, so reclaim with `/api/tabs/prune`
 (or the dashboard) when a script runs away.
 
+## Live screen (screencast)
+
+The dashboard has a **Live screen** panel: pick a tab, press Start, and you get
+that tab's rendering streamed as JPEG frames. Clicking or typing in the image is
+forwarded to the page, so it works as a remote control.
+
+How it works: the page opens the same `/pw` relay the Playwright clients use,
+attaches to the chosen target, and calls `Page.startScreencast`. Each
+`Page.screencastFrame` is drawn into an `<img>` and acknowledged. Nothing extra
+is needed server-side, and no new dependency is involved.
+
+Two behaviours that look like bugs but are not:
+
+- **A static page emits exactly one frame.** Chrome's screencast is
+  change-driven, not a fixed-fps video. An idle page sends a single frame and
+  then nothing until something repaints. Animating content streams continuously
+  (measured: 81 frames in 8s on a ticking counter).
+- **Input to a background tab is delayed by a fixed 5s per event.** Chrome
+  throttles synthetic input to tabs that are not visible. The panel calls
+  `Target.activateTarget` before dispatching, which drops the round trip from
+  ~15s to ~130ms - and matches what clicking a live view should do anyway.
+
+Coordinates are mapped through `Page.getLayoutMetrics` (the CSS viewport), not
+through the frame metadata: `metadata.deviceWidth/Height` describe the window,
+not the page, and using them puts every click slightly off.
+
+## Desktop view (x11vnc)
+
+`/vnc.html` shows the real X framebuffer over RFB - Chrome's own UI, native
+dialogs, anything the screencast cannot see. It needs noVNC's client library:
+
+```bash
+sudo apt-get install -y novnc        # provides /usr/share/novnc
+```
+
+The page imports `/novnc/core/rfb.js` through the control plane, which serves
+those files from `MGMT_NOVNC_DIR` (default `/usr/share/novnc`) with a path
+traversal check. The RFB connection itself goes over `/vnc`, a websocket-to-TCP
+bridge to x11vnc at `MGMT_VNC_TARGET` (default `127.0.0.1:5901`).
+
+That bridge is deliberately separate from the CDP relay: the CDP relay performs
+a websocket handshake upstream, while x11vnc speaks raw RFB over plain TCP, so
+`/vnc` strips websocket framing, forwards payload bytes, and re-wraps replies in
+binary frames. It echoes the `binary` subprotocol - browsers abort the
+connection if a requested subprotocol is not accepted, which looks like an
+instant disconnect with no error.
+
 ## Configuration
 
 `/etc/cdp-manage/env` (read by the unit, mode 600):
@@ -182,6 +229,8 @@ Playwright client creates directly bypass them, so reclaim with `/api/tabs/prune
 | `MGMT_LOADER_SETTLE_MS` | `8000` | DOM-settle wait per `/api/loader` URL |
 | `MGMT_LOADER_CONCURRENCY` | `4` | `/api/loader` parallel tabs |
 | `MGMT_LOADER_MAX_URLS` | `50` | `/api/loader` URLs per call |
+| `MGMT_NOVNC_DIR` | `/usr/share/novnc` | static root for `/novnc/*` |
+| `MGMT_VNC_TARGET` | `127.0.0.1:5901` | x11vnc endpoint behind `/vnc` |
 
 ## Security
 

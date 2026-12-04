@@ -35,7 +35,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -63,6 +63,20 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_VIEWPORT = 4000;
 const MAX_FULL_HEIGHT = 20000;
 
+// Only what noVNC actually loads. Keeping the list explicit means a stray file
+// in /usr/share/novnc cannot be served by accident.
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
 // Browser-level CDP relay for Playwright (chromium.connectOverCDP) and other
 // websocket clients: ws://<host>:<port>/pw?token=<token> -> the browser
 // endpoint on the CDP port. Raw byte relay, so websocket framing, masking and
@@ -71,6 +85,15 @@ const CDP_URL = new URL(CONFIG.cdpHttp);
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const WS_PATHS = new Set(["/pw", "/cdp"]);
 const relays = new Set();
+
+// Where noVNC's static assets live, and where x11vnc listens. Both are
+// overridable so the unit can move without a code change.
+const NOVNC_DIR = process.env.MGMT_NOVNC_DIR || "/usr/share/novnc";
+const VNC_TARGET = (() => {
+  const raw = process.env.MGMT_VNC_TARGET || "127.0.0.1:5901";
+  const [host, port] = raw.split(":");
+  return { host: host || "127.0.0.1", port: Number(port) || 5901 };
+})();
 
 class HttpError extends Error {
   constructor(status, message, detail) {
@@ -635,6 +658,36 @@ async function route(req, res, url) {
     return res.end(html);
   }
 
+  // ---- desktop view: noVNC assets + the page that hosts them -------------
+  if (url.pathname === "/vnc.html" && method === "GET") {
+    const html = await readFile(join(HERE, "public", "vnc.html"), "utf8").catch(() => null);
+    if (!html) return sendJson(res, 500, { error: "vnc page asset missing" });
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-length": Buffer.byteLength(html),
+      "cache-control": "no-store",
+    });
+    return res.end(html);
+  }
+
+  if (url.pathname.startsWith("/novnc/") && method === "GET") {
+    // Static passthrough for noVNC's own ES modules. Path traversal is
+    // rejected after normalisation, not by string matching on the raw URL.
+    const rel = decodeURIComponent(url.pathname.slice("/novnc/".length));
+    const full = normalize(join(NOVNC_DIR, rel));
+    if (!full.startsWith(normalize(NOVNC_DIR) + sep)) {
+      return sendJson(res, 403, { error: "forbidden" });
+    }
+    const body = await readFile(full).catch(() => null);
+    if (!body) return sendJson(res, 404, { error: "not found" });
+    res.writeHead(200, {
+      "content-type": MIME[extname(full)] || "application/octet-stream",
+      "content-length": body.length,
+      "cache-control": "public, max-age=3600",
+    });
+    return res.end(body);
+  }
+
   if (!url.pathname.startsWith("/api/")) {
     return sendJson(res, 404, { error: "not found" });
   }
@@ -648,6 +701,27 @@ async function route(req, res, url) {
 
   if (url.pathname === "/api/health" && method === "GET") {
     return sendJson(res, 200, await health());
+  }
+
+  // Tells the desktop view where to attach. The page cannot guess the browser
+  // websocket URL (it carries a random UUID), and the token gate means it
+  // cannot ask CDP directly either.
+  if (url.pathname === "/api/stream" && method === "GET") {
+    let info;
+    try {
+      info = await cdp.version();
+    } catch (err) {
+      return sendJson(res, 502, { error: `browser unreachable: ${err.message}` });
+    }
+    const wsUrl = new URL(info.webSocketDebuggerUrl);
+    return sendJson(res, 200, {
+      browser: info.Browser,
+      // Same-origin path, so no CORS and no extra origin to allow.
+      wsPath: "/pw",
+      vncPath: "/vnc",
+      vncTarget: `${VNC_TARGET.host}:${VNC_TARGET.port}`,
+      novncBase: "/novnc/",
+    });
   }
 
   if (url.pathname === "/api/loader" && method === "POST") {
@@ -807,6 +881,140 @@ function rejectUpgrade(socket, status, reason) {
   socket.destroy();
 }
 
+// ---------------------------------------------------------------------------
+// VNC relay: websocket -> raw TCP to x11vnc.
+//
+// This is deliberately NOT the CDP relay above. That one does a websocket
+// handshake upstream and pipes whole frames. x11vnc speaks raw RFB over plain
+// TCP - no HTTP, no websocket - so this relay strips the websocket framing,
+// forwards payload bytes to the TCP socket, and re-wraps replies into binary
+// websocket frames. noVNC does the RFB decoding in the browser.
+//
+// Frame opcodes are honoured (binary 0x2, text 0x1, close 0x8, ping 0x9,
+// pong 0xA). RFB is a binary protocol, so a text frame is treated as bytes
+// too rather than rejected.
+async function proxyVnc(req, socket, head) {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  if (url.pathname !== "/vnc") return rejectUpgrade(socket, 404, "Not Found");
+  if (!authorized(req, url)) return rejectUpgrade(socket, 401, "Unauthorized");
+
+  const key = req.headers["sec-websocket-key"];
+  if (!key) return rejectUpgrade(socket, 400, "Bad Request");
+
+  const upstream = netConnect(VNC_TARGET.port, VNC_TARGET.host);
+  upstream.setNoDelay(true);
+  socket.setNoDelay(true);
+
+  const abort = () => {
+    relays.delete(socket);
+    upstream.destroy();
+    socket.destroy();
+  };
+  socket.on("error", abort);
+  upstream.on("error", abort);
+  socket.on("close", () => {
+    relays.delete(socket);
+    upstream.destroy();
+  });
+  upstream.on("close", () => {
+    relays.delete(socket);
+    socket.destroy();
+  });
+
+  upstream.once("connect", () => {
+    const lines = [
+      "HTTP/1.1 101 Switching Protocols",
+      "upgrade: websocket",
+      "connection: Upgrade",
+      `sec-websocket-accept: ${createHash("sha1").update(key + WS_GUID).digest("base64")}`,
+    ];
+    // noVNC opens with ``new WebSocket(url, 'binary')`` and the browser aborts
+    // the connection if the server does not accept a requested subprotocol.
+    // Echo the first one offered, same as the CDP relay does.
+    const protocols = req.headers["sec-websocket-protocol"];
+    if (protocols) {
+      lines.push(`sec-websocket-protocol: ${String(protocols).split(",")[0].trim()}`);
+    }
+    socket.write(lines.join("\r\n") + "\r\n\r\n");
+    relays.add(socket);
+    console.log(`[cdp-manage] vnc open -> ${VNC_TARGET.host}:${VNC_TARGET.port}`);
+  });
+
+  const encodeFrame = (opcode, payload) => {
+    const len = payload.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.alloc(2);
+      header[1] = len;
+    } else if (len < 65536) {
+      header = Buffer.alloc(4);
+      header[1] = 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    header[0] = 0x80 | opcode;
+    return Buffer.concat([header, payload]);
+  };
+
+  // x11vnc -> browser
+  upstream.on("data", (chunk) => {
+    if (!socket.destroyed && socket.writable) socket.write(encodeFrame(0x2, chunk));
+  });
+
+  // browser -> x11vnc: strip websocket framing
+  let buf = Buffer.alloc(0);
+  const consume = () => {
+    while (buf.length >= 2) {
+      const fin = (buf[0] & 0x80) !== 0;
+      const opcode = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let len = buf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2));
+        off = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < off + maskLen + len) return;
+      let payload = buf.subarray(off + maskLen, off + maskLen + len);
+      if (masked) {
+        const mask = buf.subarray(off, off + 4);
+        const un = Buffer.allocUnsafe(len);
+        for (let i = 0; i < len; i += 1) un[i] = payload[i] ^ mask[i & 3];
+        payload = un;
+      }
+      buf = buf.subarray(off + maskLen + len);
+      if (opcode === 0x8) {           // close
+        socket.end(encodeFrame(0x8, Buffer.alloc(0)));
+        upstream.end();
+        return;
+      }
+      if (opcode === 0x9) {           // ping -> pong
+        socket.write(encodeFrame(0xa, payload));
+        continue;
+      }
+      if (opcode === 0xa) continue;   // pong, ignore
+      if (opcode === 0x0 && !fin) continue; // stray continuation
+      if (payload.length) upstream.write(payload);
+    }
+  };
+
+  socket.on("data", (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    consume();
+  });
+
+  if (head && head.length) upstream.write(head);
+}
+
 function upstreamHandshake(upstreamUrl, key) {
   return [
     `GET ${upstreamUrl.pathname}${upstreamUrl.search} HTTP/1.1`,
@@ -913,7 +1121,12 @@ server.requestTimeout = 120000;
 server.headersTimeout = 65000;
 
 server.on("upgrade", (req, socket, head) => {
-  proxyCdp(req, socket, head).catch((err) => {
+  const path = (() => {
+    try { return new URL(req.url ?? "/", "http://localhost").pathname; }
+    catch { return ""; }
+  })();
+  const handler = path === "/vnc" ? proxyVnc : proxyCdp;
+  handler(req, socket, head).catch((err) => {
     console.error(`[cdp-manage] relay failed:`, err);
     socket.destroy();
   });
