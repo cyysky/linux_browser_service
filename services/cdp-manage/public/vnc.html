@@ -75,6 +75,15 @@ const $ = (id) => document.getElementById(id);
 const TOKEN = new URLSearchParams(location.search).get("token")
   || localStorage.getItem("cdpManageToken") || "";
 
+// A token in the address bar lands in history, in the referrer of anything the
+// page loads, and on screen in any screenshot of it. Take it out of the URL as
+// soon as it has been read.
+if (new URLSearchParams(location.search).has("token")) {
+  const clean = new URL(location.href);
+  clean.searchParams.delete("token");
+  history.replaceState(null, "", clean);
+}
+
 let rfb = null;
 let RFB = null;
 

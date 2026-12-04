@@ -31,6 +31,7 @@
 //   MGMT_LOADER_CONCURRENCY /api/loader parallel tabs  (default 4)
 //   MGMT_LOADER_MAX_URLS  /api/loader URLs per call   (default 50)
 
+import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -56,6 +57,15 @@ const CONFIG = {
   loaderSettleMs: num("MGMT_LOADER_SETTLE_MS", 8000),
   loaderConcurrency: num("MGMT_LOADER_CONCURRENCY", 4),
   loaderMaxUrls: num("MGMT_LOADER_MAX_URLS", 50),
+  // The X display the browser renders on. The desktop screenshot grabs this
+  // instead of the page surface, so browser UI - including a JS alert, which
+  // Page.captureScreenshot cannot see - ends up in the image.
+  display: process.env.MGMT_DISPLAY || ":95",
+  displaySize: process.env.MGMT_DISPLAY_SIZE || "1400x900",
+  // Page.captureScreenshot hangs while a JS dialog is open, so the page-level
+  // capture needs its own, much shorter deadline. The desktop grab is a
+  // separate process and is unaffected by it.
+  dialogAwareTimeoutMs: num("MGMT_DIALOG_TIMEOUT_MS", 4000),
 };
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -228,10 +238,16 @@ class CdpBrowser {
         this.#sessionTargets.delete(msg.params.sessionId);
       }
     }
-    this.#emit({ type: "cdp", method: msg.method, params: msg.params });
+    // sessionId is carried through so subscribers can map a page-level event
+    // back to its target; msg.params alone does not always contain it.
+    this.#emit({ type: "cdp", method: msg.method, params: msg.params, sessionId: msg.sessionId });
   }
 
-  send(method, params = {}, sessionId) {
+  targetForSession(sessionId) {
+    return this.#sessionTargets.get(sessionId) ?? null;
+  }
+
+  send(method, params = {}, sessionId, timeoutMs) {
     return new Promise((resolve, reject) => {
       const ws = this.#ws;
       if (!ws || ws.readyState !== 1) {
@@ -239,10 +255,11 @@ class CdpBrowser {
         return;
       }
       const id = this.#nextId++;
+      const limit = timeoutMs ?? this.timeoutMs;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
-        reject(new HttpError(504, `${method} timed out after ${this.timeoutMs} ms`));
-      }, this.timeoutMs);
+        reject(new HttpError(504, `${method} timed out after ${limit} ms`));
+      }, limit);
       this.#pending.set(id, {
         resolve: (value) => {
           clearTimeout(timer);
@@ -509,14 +526,41 @@ async function mapLimit(items, limit, worker) {
   return results;
 }
 
-async function screenshot(targetId, { full = false, width = 1280, height = 800 } = {}) {
+async function screenshot(targetId, { full = false, width = 1280, height = 800, timeoutMs } = {}) {
+  // A pending dialog blocks the renderer, so this would otherwise sit until the
+  // global timeout and then report a bare 504 with no explanation. Fail fast
+  // with the reason instead, and point at the capture that does work.
+  if (openDialogs.has(targetId)) {
+    const dialog = openDialogs.get(targetId);
+    throw new HttpError(409, `a ${dialog.type} dialog is open on this tab, so the page cannot be captured`, {
+      dialog,
+      hint: "use /api/desktop/screenshot, or POST /api/tabs/{id}/dialog to dismiss it",
+    });
+  }
   const sessionId = await cdp.attach(targetId);
-  await cdp.send("Page.enable", {}, sessionId);
-  // Headless Chrome throttles background tabs, so Page.captureScreenshot on a tab
-  // that was opened in the background can stall for tens of seconds (or hit the
-  // command timeout). Foregrounding it first brings the capture down to ~100 ms.
-  await cdp.call("Target.activateTarget", { targetId });
-  await cdp.send("Page.bringToFront", {}, sessionId);
+  // Every step below runs against a renderer that a dialog can block, so they
+  // all get the short deadline. Without it the first one alone burns the full
+  // 30s before anything is reported.
+  const limit = timeoutMs ?? CONFIG.dialogAwareTimeoutMs;
+  try {
+    await cdp.send("Page.enable", {}, sessionId, limit);
+    // Headless Chrome throttles background tabs, so Page.captureScreenshot on a
+    // tab opened in the background can stall. Foregrounding it brings the
+    // capture down to ~100ms.
+    await cdp.call("Target.activateTarget", { targetId });
+    await cdp.send("Page.bringToFront", {}, sessionId, limit);
+  } catch (err) {
+    if (err.status === 504) {
+      const dialog = openDialogs.get(targetId);
+      throw new HttpError(409, dialog
+        ? `a ${dialog.type} dialog is open on this tab, so the page cannot be captured`
+        : "this tab's renderer is not responding, which is what a pending dialog looks like", {
+        dialog: dialog ?? null,
+        hint: "GET /api/desktop/screenshot still works and shows the dialog; POST /api/tabs/{id}/dialog dismisses it",
+      });
+    }
+    throw err;
+  }
   const viewport = {
     width: clamp(Math.round(width), 64, MAX_VIEWPORT),
     height: clamp(Math.round(height), 64, MAX_VIEWPORT),
@@ -539,11 +583,168 @@ async function screenshot(targetId, { full = false, width = 1280, height = 800 }
       }
       params.captureBeyondViewport = true;
     }
-    const { data } = await cdp.send("Page.captureScreenshot", params, sessionId);
+    const { data } = await cdp.send("Page.captureScreenshot", params, sessionId, limit);
     return Buffer.from(data, "base64");
+  } catch (err) {
+    // A dialog that opened between the check above and the capture leaves this
+    // hanging until the deadline; say what happened rather than "timed out".
+    if (err.status === 504) {
+      const dialog = openDialogs.get(targetId);
+      throw new HttpError(409, dialog
+        ? `a ${dialog.type} dialog opened during capture, so the page cannot be captured`
+        : "this tab's renderer is not responding, which is what a pending dialog looks like", {
+        dialog: dialog ?? null,
+        hint: "GET /api/desktop/screenshot still works and shows the dialog; POST /api/tabs/{id}/dialog dismisses it",
+      });
+    }
+    throw err;
   } finally {
     await cdp.send("Emulation.clearDeviceMetricsOverride", {}, sessionId).catch(() => {});
   }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop capture: grab the X display itself, not the page surface.
+//
+// Page.captureScreenshot renders the page viewport only. A JS alert, confirm or
+// prompt is browser UI drawn by the window manager on top of the page, so it is
+// invisible to CDP - and worse, while one is open the page's renderer is blocked
+// and captureScreenshot never answers (measured: no reply in 6s, while the same
+// call takes 69ms with no dialog). Grabbing the display sees the dialog and is
+// unaffected by the block, which is what makes an alert diagnosable at all.
+// ---------------------------------------------------------------------------
+
+async function desktopScreenshot({ format = "png", quality } = {}) {
+  const [width, height] = CONFIG.displaySize.split("x").map((n) => Number(n) || 0);
+  if (!width || !height) throw new HttpError(500, `bad MGMT_DISPLAY_SIZE: ${CONFIG.displaySize}`);
+  const args = [
+    "-hide_banner", "-loglevel", "error",
+    "-f", "x11grab", "-video_size", `${width}x${height}`, "-i", CONFIG.display,
+    "-frames:v", "1",
+  ];
+  if (format === "jpeg") args.push("-q:v", String(clamp(Number(quality) || 70, 1, 100)));
+  args.push("-f", format === "jpeg" ? "mjpeg" : "image2pipe", "-vcodec", format === "jpeg" ? "mjpeg" : "png", "-");
+
+  const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+  const chunks = [];
+  let stderr = "";
+  child.stdout.on("data", (c) => chunks.push(c));
+  child.stderr.on("data", (c) => { stderr += c; });
+
+  const timer = setTimeout(() => child.kill("SIGKILL"), 15000);
+  try {
+    const code = await new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+    if (code !== 0) {
+      throw new HttpError(502, `desktop capture failed (ffmpeg exit ${code}): ${stderr.trim().slice(0, 400)}`);
+    }
+    const buffer = Buffer.concat(chunks);
+    if (!buffer.length) throw new HttpError(502, `desktop capture produced no data: ${stderr.trim().slice(0, 400)}`);
+    return buffer;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JS dialog tracking.
+//
+// Page.javascriptDialogOpening only reaches us if some session has Page enabled,
+// so tracking is driven by the events themselves: a dialog is recorded when it
+// opens and cleared when it closes or its target goes away. The state is what
+// lets the API say "an alert is blocking this tab" instead of just timing out,
+// and it is what the dialog endpoints act on.
+// ---------------------------------------------------------------------------
+
+// Page.javascriptDialogOpening is delivered only to a session that already has
+// Page enabled, and Chrome does NOT replay it: a session that enables Page after
+// the dialog is up gets no event at all, its Page.enable hangs, and
+// handleJavaScriptDialog on it answers "No dialog is showing" (all measured).
+// So Page has to be on before the dialog appears - there is no way to recover
+// afterwards. That is what this watcher is for.
+const watched = new Set();
+
+// Attach and enable Page on one tab. Read-only as far as the page is concerned:
+// it observes events and changes nothing about how the tab renders or behaves.
+async function watchTarget(targetId) {
+  if (watched.has(targetId)) return;
+  try {
+    const sessionId = await cdp.attach(targetId);
+    await cdp.send("Page.enable", {}, sessionId, 5000);
+    watched.add(targetId);
+  } catch {
+    // Mid-navigation, already gone, or blocked by a dialog. The sweep retries;
+    // nothing here is worth failing over.
+  }
+}
+
+const openDialogs = new Map(); // targetId -> dialog descriptor
+
+cdp.onEvent((event) => {
+  if (event.type !== "cdp") return;
+  const { method, params, sessionId } = event;
+  if (method === "Page.javascriptDialogOpening") {
+    const targetId = cdp.targetForSession(sessionId);
+    if (!targetId) return;
+    openDialogs.set(targetId, {
+      type: params.type,
+      message: params.message ?? "",
+      url: params.url ?? "",
+      // prompt() carries the pre-filled value; alert/confirm do not.
+      defaultPrompt: params.defaultPrompt ?? null,
+      openedAt: new Date().toISOString(),
+    });
+  } else if (method === "Page.javascriptDialogClosed") {
+    const targetId = cdp.targetForSession(sessionId);
+    if (targetId) openDialogs.delete(targetId);
+  } else if (method === "Target.targetDestroyed") {
+    openDialogs.delete(params.targetId);
+    watched.delete(params.targetId);
+  } else if (method === "Target.targetCreated" || method === "Target.targetInfoChanged") {
+    // Event-driven so a new tab is covered immediately. A periodic sweep alone
+    // leaves a window in which a page that alerts on load would be missed.
+    const info = params.targetInfo;
+    if (info?.type === "page") watchTarget(info.targetId);
+  }
+});
+
+// Backstop for tabs that existed before this process started, or whose
+// targetCreated arrived before the websocket was listening.
+async function watchPages() {
+  let pages;
+  try {
+    pages = await pageTargets();
+  } catch {
+    return; // browser not up yet; the next tick retries
+  }
+  const live = new Set(pages.map((p) => p.targetId));
+  for (const id of [...watched]) {
+    if (!live.has(id)) watched.delete(id);
+  }
+  for (const page of pages) await watchTarget(page.targetId);
+}
+
+// Handle a pending dialog. Chrome answers this even though the page's renderer
+// is blocked (measured: 1ms while alert() held the tab), which is why this is
+// the only way to clear an alert from the API.
+//
+// It must go out on the session that received the opening event: a different
+// session is told "No dialog is showing" even though the dialog is visibly on
+// screen. cdp.attach() reuses the cached session, which is that same one, so
+// this holds as long as the watcher got there first - and the 409 below covers
+// the case where it did not.
+async function handleDialog(targetId, { accept = true, promptText } = {}) {
+  const dialog = openDialogs.get(targetId);
+  const sessionId = await cdp.attach(targetId);
+  const params = { accept: Boolean(accept) };
+  if (promptText !== undefined && promptText !== null) params.promptText = String(promptText);
+  await cdp.send("Page.handleJavaScriptDialog", params, sessionId);
+  // The close event normally clears the record, but do not wait on it: a caller
+  // that only wants the dialog gone should not depend on event delivery.
+  openDialogs.delete(targetId);
+  return { handled: true, type: dialog?.type ?? null, message: dialog?.message ?? null, accept: Boolean(accept) };
 }
 
 // ---------------------------------------------------------------------------
@@ -647,21 +848,13 @@ async function route(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
-  if (url.pathname === "/" && method === "GET") {
-    const html = await readFile(join(HERE, "public", "index.html"), "utf8").catch(() => null);
-    if (!html) return sendJson(res, 500, { error: "dashboard asset missing" });
-    res.writeHead(200, {
-      "content-type": "text/html; charset=utf-8",
-      "content-length": Buffer.byteLength(html),
-      "cache-control": "no-store",
-    });
-    return res.end(html);
-  }
-
-  // ---- desktop view: noVNC assets + the page that hosts them -------------
-  if (url.pathname === "/vnc.html" && method === "GET") {
-    const html = await readFile(join(HERE, "public", "vnc.html"), "utf8").catch(() => null);
-    if (!html) return sendJson(res, 500, { error: "vnc page asset missing" });
+  // ---- pages + desktop view: static HTML, then noVNC's own ES modules -----
+  // The three pages are served by one branch: each is a static file in public/,
+  // so a new page does not need another copy of the same boilerplate.
+  const PAGE = { "/": "index.html", "/vnc.html": "vnc.html", "/stream.html": "stream.html" }[url.pathname];
+  if (PAGE && method === "GET") {
+    const html = await readFile(join(HERE, "public", PAGE), "utf8").catch(() => null);
+    if (!html) return sendJson(res, 500, { error: PAGE + " asset missing" });
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
       "content-length": Buffer.byteLength(html),
@@ -701,6 +894,28 @@ async function route(req, res, url) {
 
   if (url.pathname === "/api/health" && method === "GET") {
     return sendJson(res, 200, await health());
+  }
+
+  // The whole X display, browser UI included. This is the capture that works
+  // when a tab is blocked by a JS dialog, and the one that shows a dialog at all.
+  if (url.pathname === "/api/desktop/screenshot" && method === "GET") {
+    const format = url.searchParams.get("format") === "jpeg" ? "jpeg" : "png";
+    const image = await desktopScreenshot({ format, quality: url.searchParams.get("quality") });
+    res.writeHead(200, {
+      "content-type": format === "jpeg" ? "image/jpeg" : "image/png",
+      "content-length": image.length,
+      "cache-control": "no-store",
+    });
+    return res.end(image);
+  }
+
+  // Every tab currently blocked by a dialog. One call answers "is anything
+  // stuck?" without probing each tab in turn.
+  if (url.pathname === "/api/dialogs" && method === "GET") {
+    return sendJson(res, 200, {
+      dialogs: [...openDialogs].map(([targetId, dialog]) => ({ targetId, ...dialog })),
+      count: openDialogs.size,
+    });
   }
 
   // Tells the desktop view where to attach. The page cannot guess the browser
@@ -852,17 +1067,36 @@ async function route(req, res, url) {
     if (action === "screenshot" && method === "GET") {
       await requirePage(targetId);
       const full = ["1", "true", "yes"].includes(String(url.searchParams.get("full") || "").toLowerCase());
+      const format = url.searchParams.get("format") === "jpeg" ? "jpeg" : "png";
       const png = await screenshot(targetId, {
         full,
         width: Number(url.searchParams.get("width")) || 1280,
         height: Number(url.searchParams.get("height")) || 800,
+        timeoutMs: CONFIG.dialogAwareTimeoutMs,
       });
       res.writeHead(200, {
-        "content-type": "image/png",
+        "content-type": format === "jpeg" ? "image/jpeg" : "image/png",
         "content-length": png.length,
         "cache-control": "no-store",
       });
       return res.end(png);
+    }
+    // Pending dialog on this tab, if any. Cheap, and the thing to check before
+    // anything else when a tab has stopped responding.
+    if (action === "dialog" && method === "GET") {
+      await requirePage(targetId);
+      return sendJson(res, 200, { targetId, dialog: openDialogs.get(targetId) ?? null });
+    }
+    if (action === "dialog" && method === "POST") {
+      await requirePage(targetId);
+      const body = await readJson(req);
+      if (!openDialogs.has(targetId)) {
+        return sendJson(res, 409, { error: "no dialog is open on this tab", dialog: null });
+      }
+      return sendJson(res, 200, await handleDialog(targetId, {
+        accept: body.accept !== false,
+        promptText: body.promptText,
+      }));
     }
     return sendJson(res, 405, { error: `method ${method} not allowed for ${url.pathname}` });
   }
@@ -1156,3 +1390,9 @@ if (!LOOPBACK.has(CONFIG.bind) && !process.env.MGMT_TOKEN) {
 server.listen(CONFIG.port, CONFIG.bind, () => {
   console.log(`[cdp-manage] listening on http://${CONFIG.bind}:${CONFIG.port} -> ${CONFIG.cdpHttp} (max ${CONFIG.maxTabs} tabs)`);
 });
+
+// Keep Page enabled on every tab so a dialog on any of them is reported. The
+// sweep is cheap and idempotent; a 2s cadence is fast enough to catch a dialog
+// well before a human or a script would have waited on a hung request.
+watchPages();
+setInterval(watchPages, 2000).unref();

@@ -101,7 +101,11 @@ one-off browser links).
 | `POST` | `/api/tabs/:id/activate` | bring to front |
 | `POST` | `/api/tabs/:id/eval` | `{expression, awaitPromise}` |
 | `GET` | `/api/tabs/:id/text` | title, url, innerText, links, resources (`limit`, `waitMs`) |
-| `GET` | `/api/tabs/:id/screenshot` | PNG (`full`, `width`, `height`) |
+| `GET` | `/api/tabs/:id/screenshot` | PNG of the page (`full`, `width`, `height`); 409 while a dialog is open |
+| `GET` | `/api/tabs/:id/dialog` | the pending `alert`/`confirm`/`prompt` on this tab, or `null` |
+| `POST` | `/api/tabs/:id/dialog` | answer it: `{accept, promptText}` |
+| `GET` | `/api/dialogs` | every tab currently blocked by a dialog |
+| `GET` | `/api/desktop/screenshot` | PNG/JPEG of the whole X display (`format`, `quality`) |
 | `POST` | `/api/loader` | `{urls: [...]}` -> `[{page_content, metadata}]` for Open WebUI |
 | `GET` | `/api/events` | SSE: target created/changed/destroyed |
 | `GET` | `/healthz` | unauthenticated liveness probe |
@@ -166,11 +170,14 @@ The tab cap and LRU tracking apply to tabs opened through `/api/tabs`; pages a
 Playwright client creates directly bypass them, so reclaim with `/api/tabs/prune`
 (or the dashboard) when a script runs away.
 
-## Live screen (screencast)
+## Per-tab stream (screencast)
 
-The dashboard has a **Live screen** panel: pick a tab, press Start, and you get
-that tab's rendering streamed as JPEG frames. Clicking or typing in the image is
-forwarded to the page, so it works as a remote control.
+Every row in **Loaded tabs** has a **Stream** button next to **Capture**. It
+opens `/stream.html?target=<tab id>`, which mirrors that one tab's rendering as
+JPEG frames; clicking or typing in the image is forwarded to the page, so it
+works as a remote control. The stream is a separate page rather than a panel
+below the tab list, so one tab can be watched full-window while the dashboard
+stays usable for the others.
 
 How it works: the page opens the same `/pw` relay the Playwright clients use,
 attaches to the chosen target, and calls `Page.startScreencast`. Each
@@ -187,11 +194,11 @@ Two behaviours that look like bugs but are not:
   frames in 6s for a hidden tab versus 18 frames/6s for the same page once
   activated, on content animating every 120ms. Chrome only composites visible
   tabs and the screencast encoder is fed by the compositor, so watching a tab
-  necessarily brings it to the front. The panel calls `Target.activateTarget`
+  necessarily brings it to the front. The page calls `Target.activateTarget`
   before `Page.startScreencast`; without it the view stays black while the
   status still reads "live", which is a misleading state worth knowing about.
 - **Input to a background tab is delayed by a fixed 5s per event.** Chrome
-  throttles synthetic input to tabs that are not visible. The panel calls
+  throttles synthetic input to tabs that are not visible. The page calls
   `Target.activateTarget` before dispatching, which drops the round trip from
   ~15s to ~130ms - and matches what clicking a live view should do anyway.
 
@@ -199,10 +206,19 @@ Coordinates are mapped through `Page.getLayoutMetrics` (the CSS viewport), not
 through the frame metadata: `metadata.deviceWidth/Height` describe the window,
 not the page, and using them puts every click slightly off.
 
+### URL bar
+
+The URL bar takes what people actually type. A bare host gets `https://`; a bare
+IP literal, `localhost` or an IPv6 literal gets `http://`, because those almost
+never have a certificate and `https://` on them would simply fail to connect. An
+explicit scheme is never rewritten, so `chrome://version` and `about:blank` are
+left alone. The same normalisation applies to the per-tab "Navigate to" field.
+
 ## Desktop view (x11vnc)
 
 `/vnc.html` shows the real X framebuffer over RFB - Chrome's own UI, native
-dialogs, anything the screencast cannot see. It needs noVNC's client library:
+dialogs, anything the screencast cannot see. The dashboard header links to it.
+It needs noVNC's client library:
 
 ```bash
 sudo apt-get install -y novnc        # provides /usr/share/novnc
@@ -219,6 +235,68 @@ a websocket handshake upstream, while x11vnc speaks raw RFB over plain TCP, so
 binary frames. It echoes the `binary` subprotocol - browsers abort the
 connection if a requested subprotocol is not accepted, which looks like an
 instant disconnect with no error.
+
+## JS dialogs and the desktop screenshot
+
+A page can raise `alert()`, `confirm()` or `prompt()`. Chrome draws those as
+browser UI on top of the page, and they **block that tab's renderer**. Two
+consequences, both measured on this setup:
+
+- **`Page.captureScreenshot` cannot see a dialog, and hangs while one is open.**
+  No reply in 6s, against 69ms with no dialog. Other tabs are unaffected, so it
+  is a per-tab block. `/api/tabs/:id/screenshot` therefore returns **409** with
+  the dialog in the body, within a few seconds, instead of a bare 504 after 30.
+- **`GET /api/desktop/screenshot` grabs the X display** with `ffmpeg -f x11grab`
+  and sees everything: browser UI, tab strip, and the dialog itself. It is a
+  separate process, so the blocked renderer does not affect it (~150-200ms).
+
+### Answering a dialog
+
+```bash
+# what is blocking what
+curl -H "authorization: Bearer $TOKEN" localhost:9300/api/dialogs
+
+# accept a prompt and type into it
+curl -X POST -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"accept":true,"promptText":"typed text"}' \
+  localhost:9300/api/tabs/$ID/dialog
+
+# decline a confirm
+curl -X POST ... -d '{"accept":false}' localhost:9300/api/tabs/$ID/dialog
+```
+
+`Page.handleJavaScriptDialog` answers in ~1ms even while the tab is blocked,
+which makes it the only way to clear a dialog from the API. The page then sees
+the real return value: `false` for a declined `confirm()`, the typed string for
+an accepted `prompt()`.
+
+### Why the service watches every tab
+
+`Page.javascriptDialogOpening` reaches only a session that **already** has `Page`
+enabled, and Chrome does not replay it. A session that enables `Page` after the
+dialog is up gets no event, its `Page.enable` hangs, and
+`handleJavaScriptDialog` on it answers `No dialog is showing` - even though the
+dialog is on screen. So `Page` has to be on *before* the dialog appears; there
+is no recovery afterwards.
+
+That is what the watcher is for: it enables `Page` on every page target, driven
+by `Target.targetCreated` so a new tab is covered immediately, with a 2s sweep as
+a backstop for tabs that predate the process. Attaching and enabling `Page` only
+observes - it changes nothing about what a page does or how it renders.
+
+A dialog on a tab that this service never saw (opened before it started, or
+missed in a race) is still reported as a 409 on the page screenshot, but without
+the dialog detail. Restarting the service after a tab is already blocked does
+not help: the new process cannot learn about a dialog that opened before it
+attached. Tabs created through `/api/tabs` are always covered.
+
+### In the dashboard
+
+The header's **Desktop screenshot** button shows the whole display in a modal,
+which is the one capture that works when a tab is stuck. When any tab is blocked
+by a dialog, an alert banner lists it with **Accept** / **Cancel** (and a text
+field for a `prompt`, pre-filled with the page's default), so a stuck tab can be
+cleared without leaving the dashboard.
 
 ## Configuration
 
@@ -238,6 +316,9 @@ instant disconnect with no error.
 | `MGMT_LOADER_MAX_URLS` | `50` | `/api/loader` URLs per call |
 | `MGMT_NOVNC_DIR` | `/usr/share/novnc` | static root for `/novnc/*` |
 | `MGMT_VNC_TARGET` | `127.0.0.1:5901` | x11vnc endpoint behind `/vnc` |
+| `MGMT_DISPLAY` | `:95` | X display grabbed by `/api/desktop/screenshot` |
+| `MGMT_DISPLAY_SIZE` | `1400x900` | its size, as `WxH` |
+| `MGMT_DIALOG_TIMEOUT_MS` | `4000` | deadline for page capture, which a dialog blocks |
 
 ## Security
 
