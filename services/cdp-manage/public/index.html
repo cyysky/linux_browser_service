@@ -502,6 +502,11 @@ async function liveStart() {
   live.sessionId = attached.sessionId;
   await liveCmd("Page.enable", {});
   await liveRefreshBox();
+  // A background tab emits no screencast frames at all - measured 0 frames in
+  // 6s background vs 18 frames/6s once activated, on a page animating every
+  // 120ms. Chrome only composites visible tabs, and the encoder is fed from
+  // the compositor. So watching a tab means bringing it to the front.
+  await liveCmd("Target.activateTarget", { targetId: tabId });
   await liveCmd("Page.startScreencast", {
     // everyNthFrame:1 makes the browser render and encode every single frame,
     // which starves the same browser process that has to answer our input

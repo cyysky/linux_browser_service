@@ -183,6 +183,13 @@ Two behaviours that look like bugs but are not:
   change-driven, not a fixed-fps video. An idle page sends a single frame and
   then nothing until something repaints. Animating content streams continuously
   (measured: 81 frames in 8s on a ticking counter).
+- **A background tab emits no frames at all.** Not fewer - zero. Measured 0
+  frames in 6s for a hidden tab versus 18 frames/6s for the same page once
+  activated, on content animating every 120ms. Chrome only composites visible
+  tabs and the screencast encoder is fed by the compositor, so watching a tab
+  necessarily brings it to the front. The panel calls `Target.activateTarget`
+  before `Page.startScreencast`; without it the view stays black while the
+  status still reads "live", which is a misleading state worth knowing about.
 - **Input to a background tab is delayed by a fixed 5s per event.** Chrome
   throttles synthetic input to tabs that are not visible. The panel calls
   `Target.activateTarget` before dispatching, which drops the round trip from
