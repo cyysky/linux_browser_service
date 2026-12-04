@@ -29,7 +29,13 @@ ProtectHome=false
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-RestrictNamespaces=true
+# RestrictNamespaces must stay false: stock Chrome's sandbox IS a user namespace.
+# With it true, Chrome cannot unshare and dies instantly with SIGTRAP before CDP
+# binds - the crash gives no useful message (it is a sandbox init failure, not a
+# bug in Chrome). The old headless unit got away with it only because it passed
+# --no-sandbox, which is worse for fingerprinting.
+RestrictNamespaces=false
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 LockPersonality=true
 LimitNOFILE=65536
 

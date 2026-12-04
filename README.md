@@ -59,7 +59,26 @@ this entirely by owning its own X server with no cookie auth.
 
 ## Install
 
-Requires Chrome for Testing under `/opt/chrome-for-testing/chrome-linux64/`.
+### Which Chrome
+
+The launcher prefers **stock Google Chrome** (`/usr/bin/google-chrome`), which is
+what you want: Chrome for Testing ships with a permanent
+`"only for automated testing"` banner and a distinct brand order in
+`navigator.userAgentData`, and plenty of production sites treat that as a bot
+signal. CFT is kept only as a fallback for hosts that have no real Chrome.
+
+```bash
+sudo apt-get install -y google-chrome-stable   # or the .deb from dl.google.com
+```
+
+Resolution order: `$CDP_GUI_BIN` → `/usr/bin/google-chrome` →
+`/opt/google/chrome/chrome` → `/opt/chrome-for-testing/chrome-linux64/chrome`
+(warns loudly when it falls this far).
+
+Stock Chrome keeps its sandbox, so `--no-sandbox` is **not** passed. That has a
+consequence for the systemd unit: the sandbox *is* a user namespace, so
+`RestrictNamespaces=true` kills Chrome with an unexplained `SIGTRAP` before CDP
+binds. The unit sets it to `false` and restricts address families instead.
 
 ```bash
 sudo apt-get install -y --no-install-recommends xvfb x11vnc

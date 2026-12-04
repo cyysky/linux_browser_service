@@ -37,7 +37,28 @@ DISPLAY_NUM="${CDP_GUI_DISPLAY:-:95}"
 SCREEN="${CDP_GUI_SCREEN:-1400x900x24}"
 CDP_PORT="${CDP_GUI_PORT:-9222}"
 PROFILE="${CDP_GUI_PROFILE:-/home/server/.cache/chrome-xvfb-cdp}"
-CHROME="${CDP_GUI_BIN:-/opt/chrome-for-testing/chrome-linux64/chrome}"
+# Binary selection matters for fingerprinting, not just for rendering.
+#
+# Google Chrome stable is the default. Chrome for Testing ships with a visible
+# "only for automated testing" banner, a Chrome-for-Testing version banner in the
+# UI, and a distinctly different Client Hints brand order: on 153 the brands
+# report as ['Google Chrome', 'Chromium', 'Not_A Brand'], whereas stock Chrome
+# reports ['Chromium', 'Not.A/Brand', 'Google Chrome']. "Not_A Brand" with an
+# underscore is the automation flavour; real Chrome uses "Not.A/Brand" with
+# periods and lists it earlier. Sites that fingerprint Client Hints read that
+# difference directly, so CFT gets challenged where stock Chrome does not.
+#
+# Therefore: prefer stock Chrome, keep CFT as an explicit fallback only.
+if [ -n "${CDP_GUI_BIN:-}" ]; then
+  CHROME="$CDP_GUI_BIN"
+elif [ -x /usr/bin/google-chrome ]; then
+  CHROME=/usr/bin/google-chrome
+elif [ -x /opt/google/chrome/chrome ]; then
+  CHROME=/opt/google/chrome/chrome
+else
+  CHROME=/opt/chrome-for-testing/chrome-linux64/chrome
+  log "WARNING: falling back to Chrome for Testing; sites may fingerprint it"
+fi
 VNC_PORT="${CDP_GUI_VNC_PORT:-5901}"
 VNC_ENABLE="${CDP_GUI_VNC:-1}"
 
@@ -92,8 +113,22 @@ log "Xvfb ready on ${DISPLAY_NUM}"
 
 mkdir -p "$PROFILE"
 
-# Keep the profile small: crash databases and GPU caches grow without bound on
-# a long-lived automation browser and are worthless after the fact.
+# Sandbox: stock Chrome runs its own namespace sandbox and ships an AppArmor
+# profile, so --no-sandbox is not needed and actively hurts stealth (some
+# detectors probe whether the sandbox is off). Only disable it for Chrome for
+# Testing, which has no setuid helper, or when explicitly requested.
+SANDBOX_FLAGS=()
+case "$CHROME" in
+  *chrome-for-testing*)
+    SANDBOX_FLAGS+=(--no-sandbox)
+    log "Chrome for Testing detected; sandbox disabled for compatibility"
+    ;;
+esac
+if [ "${CDP_GUI_NO_SANDBOX:-0}" = "1" ]; then
+  SANDBOX_FLAGS+=(--no-sandbox)
+  log "sandbox disabled by CDP_GUI_NO_SANDBOX=1"
+fi
+
 CHROME_FLAGS=(
   "--remote-debugging-port=${CDP_PORT}"
   "--remote-debugging-address=127.0.0.1"
@@ -101,17 +136,15 @@ CHROME_FLAGS=(
   "--user-data-dir=${PROFILE}"
   --no-first-run
   --no-default-browser-check
-  --no-sandbox
   --disable-dev-shm-usage
   --ozone-platform=x11
-  --disable-crash-reporter
-  --disable-breakpad
   --disable-features=Translate,MediaRouter
   --disable-background-timer-throttling
   --disable-backgrounding-occluded-windows
   --disable-renderer-backgrounding
   --window-size=1400,900
   --window-position=0,0
+  "${SANDBOX_FLAGS[@]}"
   about:blank
 )
 
