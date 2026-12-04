@@ -1,0 +1,37 @@
+[Unit]
+Description=GUI Chrome on virtual X (Xvfb :95) with CDP on 127.0.0.1:9222
+Documentation=https://developer.chrome.com/docs/devtools/remote-debugging/
+# Deliberately NOT ordered after graphical-session.target: this stack must be
+# usable straight after boot, before user "server" has logged in. Graphically it
+# brings its own X server (Xvfb), so it has no dependency on the desktop session.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=server
+Group=server
+ExecStart=/home/server/services/cdp-manage/chrome-gui-xvfb.sh
+# Chrome flush-on-TERM; the script escalates to KILL only after a grace period.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=25
+Restart=always
+RestartSec=5
+
+# The virtual display and the profile live in the home directory.
+ReadWritePaths=/home/server/.cache /tmp
+
+NoNewPrivileges=false
+PrivateTmp=false
+ProtectSystem=full
+ProtectHome=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
