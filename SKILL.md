@@ -1,18 +1,26 @@
 ---
 name: linux_browser_service
-description: "Run a Chrome-for-Testing browser service on an x86_64 Linux host and drive it over the Chrome DevTools Protocol (CDP): open URLs, take screenshots, scrape content, run JavaScript, fill forms, click, inspect console and network. Defaults to a full GUI Chrome on a virtual X display (Xvfb) so it behaves like a desktop browser (navigator.webdriver false, plain Chrome UA, real window, human-viewable over VNC) and runs at boot with no logged-in user; chrome-headless-shell is the lighter legacy option. Includes a token-authenticated control plane on :9300 with a dashboard and a 10-tab cap. Do not use for: cloud browser services, raw HTTP without a browser, parsing local HTML/JSON, or non-web tasks."
+description: "Run a GUI Chrome browser service on an x86_64 Linux host and drive it over the Chrome DevTools Protocol (CDP): open URLs, take screenshots, scrape content, run JavaScript, fill forms, click, inspect console and network. A real GUI Chrome on a virtual X display (Xvfb) so it behaves like a desktop browser (navigator.webdriver false, plain Chrome UA, real window, human-viewable over VNC including a touch-first mobile page) and starts at boot with no logged-in user. Deployed as one Docker container with a token-authenticated control plane on :9300, dashboard, SSE, and a 10-tab cap. Do not use for: cloud browser services, raw HTTP without a browser, parsing local HTML/JSON, or non-web tasks."
 ---
 
 # Linux browser service (CDP)
 
-Drive a Chrome-for-Testing build on an x86_64 Linux host over the Chrome DevTools
-Protocol. Use it for browsing, scraping, screenshots, JS evaluation, form filling,
+Drive a real GUI Chrome on an x86_64 Linux host over the Chrome DevTools Protocol.
+Use it for browsing, scraping, screenshots, JS evaluation, form filling,
 network/console inspection, and browser automation against web apps.
 
-## Pick a mode first
+## What it is
 
-**GUI mode (default).** `scripts/chrome-gui-xvfb.sh` + `chrome-gui.service`. Chrome
-renders into an Xvfb display instead of running windowless:
+One Docker container, `network_mode: host`, `restart: unless-stopped`:
+
+```
+Xvfb :95  →  Chrome (CDP 127.0.0.1:9222)  →  x11vnc 127.0.0.1:5901  →  node :9300
+```
+
+Chrome is **stock Google Chrome**, pinned by build arg. Not Chrome for Testing:
+CFT ships a permanent `"only for automated testing"` banner and a distinct brand
+order in `navigator.userAgentData`, and plenty of production sites treat that as a
+bot signal.
 
 - real window and real compositor path, so layout, fonts, media match a desktop
 - `navigator.webdriver === false`, UA is plain `Chrome/<ver>`, not `HeadlessChrome`
@@ -21,36 +29,77 @@ renders into an Xvfb display instead of running windowless:
   the GNOME/Wayland session
 - `x11vnc` on `127.0.0.1:5901` lets a human watch or take over for a captcha
 
-**Headless mode (legacy).** `scripts/chrome-headless.sh`. Lighter, but it advertises
-`HeadlessChrome/<ver>`, has no window, and cannot be observed. Keep it for cheap
-scraping of sites that do not fight back.
-
-Rule of thumb: **GUI when a site defends itself or when you need to see what
-happened; headless when you just need bytes fast.**
-
-## Install
+## Deploy
 
 ```bash
-# Chromium
-CFT_DIR=/opt/chrome-for-testing
-curl -fsSL -o /tmp/cft.json \
-  https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json
-# pick the stable linux64 "chrome" URL for your platform, then:
-python3 - <<'PY'
-import json,urllib.request
-d=json.load(open('/tmp/cft.json'))['channels']['Stable']['downloads']['chrome']
-print([x['url'] for x in d if x['platform']=='linux64'][0])
-PY
-# download and unzip into $CFT_DIR, then:
-"$CFT_DIR"/chrome-linux64/chrome --version
-
-# GUI mode (default)
-apt-get install -y --no-install-recommends xvfb x11vnc
-sudo bash scripts/install-browser.sh
-
-# control plane (optional)
-sudo bash services/cdp-manage/deploy.sh     # prints the bearer token
+cd services/cdp-manage
+printf 'MGMT_TOKEN=%s\n' "$(openssl rand -hex 16)" > .env   # chmod 600, never committed
+docker compose up -d --build
 ```
+
+Bump `CHROME_VERSION` in `docker-compose.yml` and rebuild to upgrade Chrome.
+
+## Verify
+
+```bash
+curl -sS http://127.0.0.1:9222/json/version   # browser info + browser WS URL
+curl -sS http://127.0.0.1:9222/json           # page/worker/service_worker targets
+ss -tlnp | grep -E ':9222|:9300|:5901'        # 9222 + 5901 loopback only, 9300 outward
+```
+
+CDP has **no authentication** and allows full control of the browser. Keep it on
+loopback. Never expose 9222 publicly — put the control plane (`:9300`,
+token-authenticated) in front of it instead.
+
+## Agent API — read this first
+
+The control plane describes itself. `GET /api/agent` returns a machine-readable
+guide: workflow, every endpoint, and the traps with how to get out of them.
+`GET /api/tools` returns function-calling schemas; `/openapi.json` is OpenAPI 3.1.
+**Read `/api/agent` rather than hardcoding from this file.**
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9300/api/agent | jq
+```
+
+Auth: `Authorization: Bearer <MGMT_TOKEN>`, or `?token=<MGMT_TOKEN>` for websockets
+and `<img>` tags. A 401 returns the same guide with `authed: false`.
+
+One call does the common case — open, navigate, wait for the DOM, return text:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com"}' http://127.0.0.1:9300/api/browse
+```
+
+It closes the tab it opened unless you pass `keepTab: true`.
+
+### The traps that actually cost time
+
+- **A call hangs or times out** — almost always a JS dialog blocking that tab.
+  `GET /api/dialogs`, then `POST /api/tabs/{id}/dialog`. Every other call on that
+  tab hangs until it is answered.
+- **Screenshot of a tab times out but the page looks fine** — a dialog is open.
+  `Page.captureScreenshot` blocks while one is up; use `/api/desktop/screenshot`,
+  which captures the whole X display including browser UI.
+- **Page text empty on a tab you just opened** — still loading. Pass `waitMs` to
+  `/api/tabs/{id}/text`, or use `/api/browse`, which waits for you.
+- **`eval` returns null** — the expression returned nothing. Wrap it:
+  `(() => { ...; return x; })()`. Add `awaitPromise: true` for promises.
+- **A tab id 404s** — the user closed it in VNC, or the tab cap evicted it. Ids are
+  not stable across a browser restart; re-read `GET /api/tabs`.
+- **State changes under you** — the VNC session is shared and a human can move the
+  mouse or close tabs. Re-read before acting.
+
+### Playwright over the relay
+
+```js
+const { chromium } = require('playwright');
+const browser = await chromium.connectOverCDP(
+  `ws://<host>:9300/pw?token=${process.env.MGMT_TOKEN}`);   // also at /cdp
+```
+
+`ws://<host>:9300/vnc?token=<MGMT_TOKEN>` relays raw RFB to x11vnc.
 
 ## Why GUI mode exists — and why Xvfb
 
@@ -61,121 +110,70 @@ desktop browser, so it is both the place to develop automation for a new site an
 the fallback when a lighter engine (Lightpanda, curl) hits a wall.
 
 You *can* attach Chrome to the desktop on `:0` and get a window — until the box
-reboots and nobody logs in, at which point the browser does not exist. Xvfb starts
-from `multi-user.target` with no session dependency, so CDP answers before anyone
-logs in. That is why the unit is a **system** unit in `system.slice`, not `--user`.
+reboots and nobody logs in, at which point the browser does not exist. Xvfb is its
+own X server, so CDP answers before anyone logs in.
 
 **Never hardcode `XAUTHORITY`.** The desktop cookie is
 `/run/user/1000/.mutter-Xwaylandauth.XXXXXX` with a random suffix per login, so a
 pinned path works today and rots on the next reboot. GUI mode avoids it entirely.
 
-## Verify
-
-```bash
-curl -sS http://127.0.0.1:9222/json/version   # browser info + browser WS URL
-curl -sS http://127.0.0.1:9222/json           # page/worker/service_worker targets
-ss -tlnp | grep ':9222'                       # LISTEN, loopback only
-```
-
-CDP has **no authentication** and allows full control of the browser. Keep it on
-loopback. Never expose 9222 publicly. If you must reach it from another host, put
-the control plane (`:9300`, token-authenticated) in front of it instead of opening
-the port.
-
 ## Watch or take over the browser
 
-RDP/desktop access shows `:0`, a different display. For the automation browser:
+| Path | What it is |
+|---|---|
+| `/` | Dashboard: tabs, screenshots, events, token. |
+| `/vnc.html` | Desktop VNC with keyboard and mouse. |
+| `/mobile.html` | Touch-first VNC for phones: soft keyboard, swipe to move the pointer, double-tap drag, long-press right click. |
+| `/stream.html` | Live frame stream of one tab. |
+
+On a phone, **pinch to zoom first** — there is nothing to pan until magnified.
+
+RDP/desktop access shows `:0`, a different display from `:95`. To reach the
+automation browser directly:
 
 ```bash
 ssh -L 5901:127.0.0.1:5901 <host>
-# VNC client -> localhost:5901
 ```
 
 Useful when a site throws a captcha: solve it by hand in the VNC window and the
 automation keeps its session, cookies and all.
 
-## Drive a page
-
-```bash
-TARGET=$(curl -sS http://127.0.0.1:9222/json | node -e '
-  let s=""; process.stdin.on("data",c=>s+=c).on("end",()=>{
-    const p=JSON.parse(s).filter(t=>t.type==="page");
-    console.log(p[p.length-1]?.webSocketDebuggerUrl ?? "");
-  });')
-
-node -e '
-  const ws = new WebSocket(process.argv[1]);
-  let id = 1;
-  const send = (m,p={}) => ws.send(JSON.stringify({id:id++,method:m,params:p}));
-  ws.addEventListener("open", () => send("Page.enable"));
-  ws.addEventListener("message", e => {
-    const msg = JSON.parse(e.data);
-    if (msg.id === 1) send("Page.navigate", {url:"https://example.com"});
-    if (msg.id === 2) {
-      send("Runtime.evaluate", {expression:"document.title", returnByValue:true});
-    }
-    if (msg.id === 3) {
-      console.log(msg.result.result.value);
-      send("Page.captureScreenshot", {format:"png"});
-    }
-    if (msg.id === 4) {
-      require("fs").writeFileSync("/tmp/shot.png",
-        Buffer.from(msg.result.data,"base64"));
-      ws.close();
-    }
-  });
-' "$TARGET"
-```
-
-## Environment knobs
-
-Headless launcher: `BROWSER_BIN`, `CDP_PORT` (default 9222), `CDP_ORIGIN` (default
-`*`), `PROFILE_DIR`, `CHROME_UA`.
-
-GUI launcher: `CDP_GUI_DISPLAY` (`:95`), `CDP_GUI_SCREEN` (`1400x900x24`),
-`CDP_GUI_PORT` (`9222`), `CDP_GUI_PROFILE`, `CDP_GUI_VNC` (`0` disables),
-`CDP_GUI_VNC_PORT` (`5901`). Set them with `Environment=` on the unit.
-
-**Do not override via `BROWSER`.** VS Code and some desktops export `BROWSER` as an
-external-URL helper that rejects every Chromium flag and logs
-`Ignoring option 'X': not supported for code.`
-
 ## Two rules that are easy to get wrong
 
 **Never `kill -9` Chrome.** A SIGKILLed profile comes back wedged: instant SIGTRAP,
 core dump, and the only log line is `tag not found`. There is no repair — you need a
-fresh `--user-data-dir`. Stop with `systemctl stop chrome-gui` (SIGTERM, profile
-flushes cleanly).
+fresh profile. Stop with `docker compose stop` (SIGTERM, profile flushes cleanly).
 
 **Never `pkill -f <pattern>` inside a script.** The pattern matches the invoking
-shell's own command line and the caller kills itself. Track PIDs or use `systemctl`.
+shell's own command line and the caller kills itself. Track PIDs or use Docker.
 
-## Control plane
+## Container settings that are not optional
 
-When several scripts or people share one browser, the raw CDP endpoint on `9222`
-has no auth and no tab cap. `services/cdp-manage/` fronts it with a
-token-authenticated JSON API, a dashboard, an SSE feed, a browser-level websocket
-for Playwright, and an LRU tab cap:
-
-```bash
-curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9300/api/health
-```
-
-```js
-const browser = await chromium.connectOverCDP(`ws://<host>:9300/pw?token=${token}`);
-```
-
-See `services/cdp-manage/README.md`. Skip it for single-user same-host automation
-and drive `9222` directly.
+- **`security_opt: seccomp=unconfined`** — required for Chrome's sandbox. Docker's
+  default seccomp profile blocks the namespace syscalls the setuid sandbox needs,
+  and Chrome dies with "failed to move to new namespaces" / zygote exit 82. The
+  shortcut is `--no-sandbox`, but the sandbox stays on deliberately because some
+  bot detectors probe for it being off.
+- **`network_mode: host`** — a published Docker port is DNAT'd in PREROUTING and
+  never traverses INPUT, so the host's tcp/9300 allowlist would silently stop
+  applying. Host networking also keeps Open WebUI's loader working at
+  `http://172.19.0.1:9300/api/loader`. Consequence: 9222 and 5901 **must** stay on
+  `127.0.0.1` inside the container, or they are on the real LAN with no auth.
+- **`tmpfs: /tmp:size=512m`** — Xvfb framebuffer for `/api/desktop/screenshot`;
+  Chrome uses it instead of `/dev/shm` (`--disable-dev-shm-usage`).
+- **`cdp-profile` named volume** — a wedged profile is easy to reset.
+- **`mem_reservation: 512m` / `mem_limit: 2g`**, **`stop_grace_period: 30s`**.
 
 ## Files
 
 | Path | What it is |
 |---|---|
-| `scripts/chrome-gui-xvfb.sh` | **Default** launcher: Xvfb + GUI Chrome + optional x11vnc as one stack |
-| `scripts/chrome-gui.service` | System unit (`multi-user.target`, runs as the target user) |
-| `scripts/install-browser.sh` | Idempotent installer; retires old `chrome-headless.service` |
-| `scripts/chrome-headless.sh` | Legacy headless-shell launcher |
-| `scripts/chrome-headless.service` | Legacy unit, kept for reference |
+| `services/cdp-manage/docker-compose.yml` | The stack: build, host network, volumes, limits |
+| `services/cdp-manage/Dockerfile` | node:22-bookworm-slim + pinned Google Chrome |
+| `services/cdp-manage/entrypoint.sh` | Xvfb → Chrome → x11vnc → cdp-manage |
+| `services/cdp-manage/server.mjs` | Control plane, dashboard, SSE, tab cap |
+| `services/cdp-manage/agent-api.mjs` | `/api/agent` guide and `/api/tools` schemas |
+| `services/cdp-manage/public/` | `index.html`, `vnc.html`, `mobile.html`, `stream.html` |
+| `services/cdp-manage/novnc/` | Vendored noVNC core and vendor assets |
+| `services/cdp-manage/test-mobile*.mjs` | Mobile VNC tests (unit and live) |
 | `scripts/cap-tabs.mjs` | Closes oldest page tabs over CDP (default 10) |
-| `services/cdp-manage/` | Token-authenticated control plane + dashboard |
