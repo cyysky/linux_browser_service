@@ -1,3 +1,15 @@
 .DS_Store
 *.log
 node_modules/
+
+# Secrets: .env holds the live MGMT_TOKEN, which is also the token Open WebUI's
+# web loader authenticates with. Never commit it.
+.env
+.env.*
+!.env.example
+
+# Chrome profile: live cookies and saved logins. Kept out of git entirely; it
+# lives in the cdp-manage-profile Docker volume on the host.
+profile/
+chrome-profile/
+*.pid

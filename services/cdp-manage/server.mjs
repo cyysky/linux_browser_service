@@ -31,13 +31,14 @@
 //   MGMT_LOADER_CONCURRENCY /api/loader parallel tabs  (default 4)
 //   MGMT_LOADER_MAX_URLS  /api/loader URLs per call   (default 50)
 
-import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, open } from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
+import { agentGuide, TOOLS, openApi, llmsTxt } from "./agent-api.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -62,9 +63,14 @@ const CONFIG = {
   // Page.captureScreenshot cannot see - ends up in the image.
   display: process.env.MGMT_DISPLAY || ":95",
   displaySize: process.env.MGMT_DISPLAY_SIZE || "1400x900",
+  // Xvfb's -fbdir writes its framebuffer here as an XWD file. Reading it
+  // directly is what lets the image ship without ffmpeg (measured +441 MB) or
+  // xwd: one read plus a zlib PNG encode, no subprocess. If unset, the desktop
+  // endpoint reports that it is unavailable rather than failing obscurely.
+  fbFile: process.env.MGMT_FBFILE || "/tmp/xvfb/Xvfb_screen0",
   // Page.captureScreenshot hangs while a JS dialog is open, so the page-level
-  // capture needs its own, much shorter deadline. The desktop grab is a
-  // separate process and is unaffected by it.
+  // capture needs its own, much shorter deadline. The desktop grab reads a
+  // file and is unaffected by it.
   dialogAwareTimeoutMs: num("MGMT_DIALOG_TIMEOUT_MS", 4000),
 };
 
@@ -356,7 +362,21 @@ function describe(target) {
 async function requirePage(targetId) {
   const pages = await pageTargets();
   const page = pages.find((t) => t.targetId === targetId);
-  if (!page) throw new HttpError(404, `no page target ${targetId}`);
+  if (!page) {
+    // The usual causes are a human closing the tab in the VNC session, or the
+    // tab cap evicting it - both leave an agent guessing, so name them.
+    throw new HttpError(404, `no page target ${targetId}`, {
+      hint:
+        "That tab is not open. A person watching over VNC may have closed it, or the "
+        + `${CONFIG.maxTabs}-tab cap evicted it as least recently used. Ids are not `
+        + "stable across a browser restart either.",
+      nextSteps: [
+        "GET /api/tabs for the tabs that are actually open",
+        "POST /api/tabs to open a fresh one, or POST /api/browse to read a URL directly",
+      ],
+      docs: "/api/agent",
+    });
+  }
   touch(targetId);
   return page;
 }
@@ -614,37 +634,142 @@ async function screenshot(targetId, { full = false, width = 1280, height = 800, 
 // unaffected by the block, which is what makes an alert diagnosable at all.
 // ---------------------------------------------------------------------------
 
-async function desktopScreenshot({ format = "png", quality } = {}) {
-  const [width, height] = CONFIG.displaySize.split("x").map((n) => Number(n) || 0);
-  if (!width || !height) throw new HttpError(500, `bad MGMT_DISPLAY_SIZE: ${CONFIG.displaySize}`);
-  const args = [
-    "-hide_banner", "-loglevel", "error",
-    "-f", "x11grab", "-video_size", `${width}x${height}`, "-i", CONFIG.display,
-    "-frames:v", "1",
-  ];
-  if (format === "jpeg") args.push("-q:v", String(clamp(Number(quality) || 70, 1, 100)));
-  args.push("-f", format === "jpeg" ? "mjpeg" : "image2pipe", "-vcodec", format === "jpeg" ? "mjpeg" : "png", "-");
+// ---------------------------------------------------------------------------
+// PNG encoding of the XWD framebuffer.
+//
+// Xvfb with -fbdir mmaps its framebuffer to a file in XWD format: a 160-byte
+// header, a colormap, then raw pixels. Reading that file and encoding PNG with
+// Node's own zlib replaces ffmpeg, which measured +441 MB in the image for
+// this one endpoint, and xwd, which would be another subprocess per call.
+// ---------------------------------------------------------------------------
 
-  const child = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
-  const chunks = [];
-  let stderr = "";
-  child.stdout.on("data", (c) => chunks.push(c));
-  child.stderr.on("data", (c) => { stderr += c; });
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
 
-  const timer = setTimeout(() => child.kill("SIGKILL"), 15000);
-  try {
-    const code = await new Promise((resolve, reject) => {
-      child.on("error", reject);
-      child.on("close", resolve);
-    });
-    if (code !== 0) {
-      throw new HttpError(502, `desktop capture failed (ffmpeg exit ${code}): ${stderr.trim().slice(0, 400)}`);
+function crc32(buffer) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buffer.length; i++) c = CRC_TABLE[(c ^ buffer[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(typeAndData));
+  return Buffer.concat([length, typeAndData, crc]);
+}
+
+// Byte index of a channel within a pixel: the offset of the mask's lowest set
+// bit divided by 8. NOT Math.log2(mask) / 8 - for 0xff0000 that is 2.999, and
+// indexing a Buffer with a non-integer yields undefined, which silently
+// encodes every pixel as black.
+function channelByte(mask, name) {
+  if (!mask) throw new HttpError(500, `framebuffer has no ${name} mask`);
+  let lowest = 0;
+  while (!((mask >>> lowest) & 1)) lowest++;
+  if (lowest % 8 !== 0) {
+    throw new HttpError(500, `${name} mask 0x${mask.toString(16)} is not byte aligned`);
+  }
+  return lowest / 8;
+}
+
+function xwdToPng(buf) {
+  // XWD header: 25 big-endian uint32 fields.
+  const headerSize = buf.readUInt32BE(0);
+  const fileVersion = buf.readUInt32BE(4);
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  const bitsPerPixel = buf.readUInt32BE(44);
+  const bytesPerLine = buf.readUInt32BE(48);
+  const redMask = buf.readUInt32BE(56);
+  const greenMask = buf.readUInt32BE(60);
+  const blueMask = buf.readUInt32BE(64);
+  const ncolors = buf.readUInt32BE(76);
+
+  if (fileVersion !== 7) throw new HttpError(500, `unsupported XWD version ${fileVersion}`);
+  if (bitsPerPixel !== 32) throw new HttpError(500, `unsupported framebuffer depth ${bitsPerPixel} bpp`);
+  if (!width || !height) throw new HttpError(500, "framebuffer reports zero size");
+
+  const dataStart = headerSize + ncolors * 12;
+  const expected = dataStart + bytesPerLine * height;
+  if (buf.length < expected) {
+    throw new HttpError(500, `framebuffer truncated: ${buf.length} bytes, need ${expected}`);
+  }
+
+  const r = channelByte(redMask, "red");
+  const g = channelByte(greenMask, "green");
+  const b = channelByte(blueMask, "blue");
+
+  // Truecolour RGB, one filter byte (0 = none) per scanline. A 1400x900 frame
+  // is 3.8 MB before deflate, so this stays a few ms.
+  const raw = Buffer.allocUnsafe((width * 3 + 1) * height);
+  let o = 0;
+  for (let y = 0; y < height; y++) {
+    const row = dataStart + y * bytesPerLine;
+    raw[o++] = 0;
+    for (let x = 0; x < width; x++) {
+      const p = row + x * 4;
+      raw[o++] = buf[p + r];
+      raw[o++] = buf[p + g];
+      raw[o++] = buf[p + b];
     }
-    const buffer = Buffer.concat(chunks);
-    if (!buffer.length) throw new HttpError(502, `desktop capture produced no data: ${stderr.trim().slice(0, 400)}`);
-    return buffer;
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;  // bit depth
+  ihdr[9] = 2;  // colour type: truecolour
+
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw, { level: 6 })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+async function desktopScreenshot() {
+  let handle;
+  try {
+    handle = await open(CONFIG.fbFile, "r");
+  } catch (err) {
+    throw new HttpError(
+      503,
+      "desktop capture unavailable: cannot read the Xvfb framebuffer",
+      {
+        fbFile: CONFIG.fbFile,
+        cause: err.code || err.message,
+        hint: "Start Xvfb with -fbdir <dir> and set MGMT_FBFILE to <dir>/Xvfb_screen0, "
+          + "or use GET /api/tabs/{id}/screenshot for a single page instead.",
+      },
+    );
+  }
+  try {
+    const { size } = await handle.stat();
+    const buf = Buffer.allocUnsafe(size);
+    let read = 0;
+    // A single read() can come back short on a live mmap'd file; loop until done.
+    while (read < size) {
+      const { bytesRead } = await handle.read(buf, read, size - read, read);
+      if (bytesRead === 0) break;
+      read += bytesRead;
+    }
+    if (read < size) {
+      throw new HttpError(502, `framebuffer read short: ${read} of ${size} bytes`);
+    }
+    return xwdToPng(buf);
   } finally {
-    clearTimeout(timer);
+    await handle.close().catch(() => {});
   }
 }
 
@@ -851,7 +976,14 @@ async function route(req, res, url) {
   // ---- pages + desktop view: static HTML, then noVNC's own ES modules -----
   // The three pages are served by one branch: each is a static file in public/,
   // so a new page does not need another copy of the same boilerplate.
-  const PAGE = { "/": "index.html", "/vnc.html": "vnc.html", "/stream.html": "stream.html" }[url.pathname];
+  const PAGE = {
+    "/": "index.html",
+    "/vnc.html": "vnc.html",
+    "/stream.html": "stream.html",
+    // Touch-first VNC client for phones: soft keyboard, swipe-to-move,
+    // double-tap drag and long-press right click.
+    "/mobile.html": "mobile.html",
+  }[url.pathname];
   if (PAGE && method === "GET") {
     const html = await readFile(join(HERE, "public", PAGE), "utf8").catch(() => null);
     if (!html) return sendJson(res, 500, { error: PAGE + " asset missing" });
@@ -881,11 +1013,81 @@ async function route(req, res, url) {
     return res.end(body);
   }
 
+  // ---- agent-facing surface -----------------------------------------------
+  // These exist so a model can use this API on its first attempt instead of
+  // reverse-engineering it. The guide is deliberately reachable WITHOUT a
+  // token: an agent that arrives with no credentials learns exactly which
+  // header to send, rather than getting a bare 401 it cannot act on. It leaks
+  // only the API's own shape, never browser state.
+  if (url.pathname === "/api/agent" && method === "GET") {
+    const authed = authorized(req, url);
+    // Tab count is live browser state, so it is only revealed to a caller that
+    // already holds the token. An anonymous caller still gets the full guide.
+    let tabCount = null;
+    if (authed) {
+      try {
+        tabCount = (await pageTargets()).length;
+      } catch {
+        // Browser down: still serve the guide, the rest is just absent.
+      }
+    }
+    return sendJson(res, 200, agentGuide({
+      baseUrl: `http://${req.headers.host || `localhost:${CONFIG.port}`}`,
+      authed,
+      tabCount,
+      maxTabs: CONFIG.maxTabs,
+    }));
+  }
+
+  if (url.pathname === "/api/tools" && method === "GET") {
+    return sendJson(res, 200, {
+      tools: TOOLS,
+      count: TOOLS.length,
+      usage:
+        "Each entry is a function-calling schema. `endpoint` tells you the HTTP call it "
+        + "maps to, so you can call the API directly when you have no tool-calling layer. "
+        + "Pass these straight to the model as tools.",
+    });
+  }
+
+  if (url.pathname === "/openapi.json" && method === "GET") {
+    return sendJson(res, 200, openApi({
+      baseUrl: `http://${req.headers.host || `localhost:${CONFIG.port}`}`,
+      maxTabs: CONFIG.maxTabs,
+    }));
+  }
+
+  if (url.pathname === "/llms.txt" && method === "GET") {
+    const body = llmsTxt({
+      baseUrl: `http://${req.headers.host || `localhost:${CONFIG.port}`}`,
+      maxTabs: CONFIG.maxTabs,
+    });
+    res.writeHead(200, {
+      "content-type": "text/plain; charset=utf-8",
+      "content-length": Buffer.byteLength(body),
+      "cache-control": "no-store",
+    });
+    return res.end(body);
+  }
+
   if (!url.pathname.startsWith("/api/")) {
     return sendJson(res, 404, { error: "not found" });
   }
   if (!authorized(req, url)) {
-    return sendJson(res, 401, { error: "missing or invalid token" });
+    // A bare 401 leaves an agent with nothing to do but guess. Point it at the
+    // guide, which is readable without a token and names the exact header.
+    return sendJson(res, 401, {
+      error: "missing or invalid token",
+      hint:
+        "Every /api/* endpoint except the discovery ones needs MGMT_TOKEN. Send it as "
+        + "`Authorization: Bearer <MGMT_TOKEN>`, or as `?token=<MGMT_TOKEN>` when you "
+        + "cannot set headers (websockets, <img> tags).",
+      nextSteps: [
+        "GET /api/agent (no token needed) for the full guide",
+        "Retry with the header: Authorization: Bearer <MGMT_TOKEN>",
+      ],
+      docs: "/api/agent",
+    });
   }
 
   if (url.pathname === "/api/events" && method === "GET") {
@@ -896,13 +1098,93 @@ async function route(req, res, url) {
     return sendJson(res, 200, await health());
   }
 
+  // One call for the thing agents actually want: read this URL. Opens a tab,
+  // navigates, waits for the DOM, returns the text, and cleans up - the same
+  // work as four separate calls, minus the tab-id bookkeeping.
+  if (url.pathname === "/api/browse" && method === "POST") {
+    const body = await readJson(req);
+    const target = typeof body.url === "string" ? body.url.trim() : "";
+    if (!target) {
+      throw new HttpError(400, "url is required", {
+        hint: "Send a JSON body with an absolute URL, including the scheme.",
+        nextSteps: ['POST /api/browse with {"url": "https://example.com"}'],
+        docs: "/api/agent",
+      });
+    }
+    let parsed;
+    try {
+      parsed = new URL(target);
+    } catch {
+      throw new HttpError(400, `not a valid URL: ${target}`, {
+        hint: "The URL must be absolute. A bare hostname like example.com will be rejected.",
+        nextSteps: [`Retry with a scheme: {"url": "https://${target.replace(/^\/+/, "")}"}`],
+        docs: "/api/agent",
+      });
+    }
+    if (!/^https?:$/.test(parsed.protocol)) {
+      throw new HttpError(400, `unsupported scheme ${parsed.protocol}`, {
+        hint: "Only http and https pages can be read. Use /api/tabs/{id}/eval for other schemes.",
+        nextSteps: ["Use a http(s) URL"],
+        docs: "/api/agent",
+      });
+    }
+
+    const waitMs = Number.isFinite(body.waitMs) ? Math.max(0, Math.min(body.waitMs, 120000)) : 15000;
+    const maxChars = Number.isFinite(body.maxChars)
+      ? Math.max(1, Math.min(body.maxChars, CONFIG.maxTextChars))
+      : CONFIG.maxTextChars;
+    const keepTab = body.keepTab === true;
+
+    const created = await cdp.call("Target.createTarget", { url: "about:blank", background: true });
+    const targetId = created.targetId;
+    touch(targetId);
+    loading.add(targetId);
+    // Whether this call should close the tab on the way out. Kept as one flag
+    // rather than inferred in `finally`: the keepTab branch returns early, and
+    // a finally block that guesses wrong silently destroys the tab the caller
+    // was just told it could keep.
+    let closeOnExit = !keepTab;
+    try {
+      await evictToFit(CONFIG.maxTabs, new Set([...loading, targetId]));
+      const nav = await navigate(targetId, target, { wait: true, timeoutMs: waitMs || CONFIG.timeoutMs });
+      const page = await readPage(targetId, maxChars, 0);
+      const payload = {
+        url: page?.url ?? target,
+        title: page?.title ?? "",
+        text: page?.text ?? "",
+        textLength: page?.textLength ?? 0,
+        truncated: Boolean(page?.truncated),
+        links: page?.links ?? [],
+        loaded: nav.loaded,
+        tabId: null,
+      };
+      if (keepTab) {
+        // Re-check: eviction or a human may have closed it while we read.
+        const alive = (await pageTargets()).some((t) => t.targetId === targetId);
+        if (alive) {
+          payload.tabId = targetId;
+        } else {
+          // Nothing left to hand back, so there is nothing to keep either.
+          closeOnExit = true;
+        }
+      }
+      return sendJson(res, 200, payload);
+    } finally {
+      loading.delete(targetId);
+      // Detach our session either way: an attached session left on a tab the
+      // caller keeps would make it look busy to everything else.
+      await cdp.detach(targetId).catch(() => {});
+      if (closeOnExit) await cdp.call("Target.closeTarget", { targetId }).catch(() => {});
+    }
+  }
+
   // The whole X display, browser UI included. This is the capture that works
   // when a tab is blocked by a JS dialog, and the one that shows a dialog at all.
+  // PNG only: it is encoded in-process from Xvfb's framebuffer file.
   if (url.pathname === "/api/desktop/screenshot" && method === "GET") {
-    const format = url.searchParams.get("format") === "jpeg" ? "jpeg" : "png";
-    const image = await desktopScreenshot({ format, quality: url.searchParams.get("quality") });
+    const image = await desktopScreenshot();
     res.writeHead(200, {
-      "content-type": format === "jpeg" ? "image/jpeg" : "image/png",
+      "content-type": "image/png",
       "content-length": image.length,
       "cache-control": "no-store",
     });
@@ -1344,8 +1626,30 @@ const server = createServer((req, res) => {
   route(req, res, url).catch((err) => {
     const status = err instanceof HttpError ? err.status : 500;
     const body = { error: err.message ?? String(err) };
-    if (err instanceof HttpError && err.detail) body.detail = err.detail;
-    if (status >= 500) console.error(`[cdp-manage] ${req.method} ${url.pathname}:`, err);
+    // hint / nextSteps / docs are lifted to the top level so an agent reading
+    // the error does not have to know to look inside `detail`.
+    if (err instanceof HttpError && err.detail) {
+      const { hint, nextSteps, docs, ...rest } = err.detail;
+      if (hint) body.hint = hint;
+      if (nextSteps) body.nextSteps = nextSteps;
+      if (docs) body.docs = docs;
+      if (Object.keys(rest).length) body.detail = rest;
+    }
+    if (status >= 500) {
+      console.error(`[cdp-manage] ${req.method} ${url.pathname}:`, err);
+      // A 500 is usually the browser being unreachable or a blocked dialog,
+      // both of which an agent can act on once told.
+      if (!body.hint) {
+        body.hint =
+          "Internal error. The browser may be down, or a JS dialog may be blocking the "
+          + "tab this call targeted.";
+        body.nextSteps = [
+          "GET /api/health to check the browser is reachable",
+          "GET /api/dialogs to see whether a dialog is blocking a tab",
+        ];
+        body.docs = "/api/agent";
+      }
+    }
     if (!res.headersSent) sendJson(res, status, body);
     else res.end();
   });

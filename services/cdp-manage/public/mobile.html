@@ -1,0 +1,926 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- viewport-fit=cover + safe-area insets: the toolbar must not sit under the
+     notch or the home indicator, and pinch-zoom of the page itself is
+     disabled because the canvas handles its own scaling. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#14161a">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Mobile &middot; Chrome remote</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0e1013;
+    --panel: #1c1f25;
+    --line: #2b2f38;
+    --text: #e6e8eb;
+    --dim: #98a2b3;
+    --accent: #4c9aff;
+    --ok: #6ee7a0;
+    --bad: #ff9a9a;
+    /* Every tappable control is at least 44px: this is a thumb UI. */
+    --tap: 44px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; height: 100%;
+    overscroll-behavior: none;          /* no pull-to-refresh / rubber band */
+    background: var(--bg); color: var(--text);
+    font: 15px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  body {
+    display: flex; flex-direction: column;
+    /* dvh tracks the URL bar collapsing; vh alone leaves a gap on mobile. */
+    height: 100dvh;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right)
+             env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+
+  #stage {
+    flex: 1; position: relative; overflow: auto;
+    background: #0b0d10;
+    /* The page must never scroll or zoom from a gesture on the canvas; the
+       touch layer below interprets every gesture itself. Zoom is applied by
+       resizing the inner element, which scrolls inside this container. */
+    touch-action: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  #screen { position: relative; min-width: 100%; min-height: 100%; }
+  #screen canvas { display: block; touch-action: none; }
+
+  /* ---- top bar ------------------------------------------------------- */
+  #bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 8px; background: var(--panel);
+    border-bottom: 1px solid var(--line);
+  }
+  .pill {
+    padding: 3px 9px; border-radius: 999px; font-size: 12px;
+    background: #262b33; color: var(--dim); border: 1px solid #333944;
+    white-space: nowrap;
+  }
+  .pill.ok  { background: #12351f; color: var(--ok);  border-color: #1d5634; }
+  .pill.bad { background: #3a1717; color: var(--bad); border-color: #5c2323; }
+  .grow { flex: 1; }
+  button {
+    font: inherit; font-size: 14px; min-height: var(--tap); min-width: var(--tap);
+    padding: 0 12px; border-radius: 10px; cursor: pointer;
+    border: 1px solid #3a4150; background: #262b33; color: var(--text);
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  }
+  button:active { background: #323a47; }
+  button[aria-pressed="true"] { background: #1d3a6b; border-color: #2b5fd9; color: #fff; }
+  button:disabled { opacity: .45; }
+  button.primary { background: #2b5fd9; border-color: #3b6fe8; color: #fff; }
+
+  /* ---- bottom toolbar ------------------------------------------------ */
+  #tools {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 6px 8px; background: var(--panel);
+    border-top: 1px solid var(--line);
+  }
+  #tools .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 2px; }
+
+  /* ---- overlay panels ------------------------------------------------ */
+  .panel {
+    position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 20;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 14px; padding: 12px;
+    box-shadow: 0 10px 30px rgb(0 0 0 / .5);
+    max-height: 60%; overflow: auto;
+  }
+  .panel[hidden] { display: none; }
+  .panel h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; }
+  .grid button { min-height: 40px; font-size: 13px; padding: 0 8px; }
+  .hint { color: var(--dim); font-size: 13px; margin: 8px 0 0; }
+  .err  { color: var(--bad); word-break: break-word; }
+
+  /* ---- floating keyboard button -------------------------------------- */
+  #kbd {
+    position: absolute; right: 12px; bottom: 12px; z-index: 15;
+    width: 52px; height: 52px; border-radius: 50%; font-size: 20px;
+    background: #2b5fd9; border-color: #3b6fe8; color: #fff;
+    box-shadow: 0 6px 18px rgb(0 0 0 / .45);
+  }
+  #kbd[aria-pressed="true"] { background: #1d3a6b; }
+
+  /* ---- virtual cursor ------------------------------------------------ */
+  /* A visible cursor is essential on a phone: the remote pointer is otherwise
+     invisible and the user cannot tell where a tap will land. */
+  #cursor {
+    position: absolute; z-index: 12; width: 22px; height: 22px;
+    margin: -2px 0 0 -2px; pointer-events: none;
+    border: 2px solid #fff; border-radius: 50%;
+    box-shadow: 0 0 0 1px rgb(0 0 0 / .6), 0 2px 6px rgb(0 0 0 / .5);
+    transition: transform .08s ease-out, background-color .08s;
+    will-change: transform;
+  }
+  #cursor.down { transform: scale(.72); background: rgb(76 154 255 / .45); }
+  #cursor.right { border-color: #ffb454; }
+  @media (prefers-reduced-motion: reduce) {
+    #cursor { transition: none; }
+  }
+
+  /* ---- fullscreen hint ----------------------------------------------- */
+  #overlay {
+    position: absolute; inset: 0; z-index: 30;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 12px; text-align: center; padding: 24px;
+    background: rgb(14 16 19 / .92);
+  }
+  #overlay[hidden] { display: none; }
+  #overlay code { background: #1c1f25; padding: 2px 6px; border-radius: 5px; color: #cfd6e2; }
+
+  /* The soft keyboard must be reachable by the browser but invisible: a 1px
+     input pinned to the bottom, kept in the layout (not display:none, which
+     would stop iOS from focusing it). */
+  #ime {
+    position: absolute; left: 0; bottom: 0; width: 1px; height: 1px;
+    opacity: 0; border: 0; padding: 0; margin: 0;
+    font-size: 16px; /* <16px makes iOS Safari zoom the page on focus */
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+
+<div id="bar">
+  <span class="pill" id="status">idle</span>
+  <span class="pill" id="mode">move</span>
+  <span class="grow"></span>
+  <button id="connect" class="primary">Connect</button>
+  <button id="full" title="Fullscreen">⛶</button>
+</div>
+
+<div id="stage">
+  <div id="screen"></div>
+  <div id="cursor" hidden></div>
+  <button id="kbd" aria-pressed="false" title="Show keyboard" aria-label="Show keyboard">⌨</button>
+
+  <div class="panel" id="keysPanel" hidden>
+    <h2>Keys</h2>
+    <div class="grid" id="keyGrid"></div>
+    <p class="hint">Modifiers stay held until tapped again, so <b>Ctrl</b> then <b>C</b> works.</p>
+  </div>
+
+  <div class="panel" id="helpPanel" hidden>
+    <h2>Touch gestures</h2>
+    <p class="hint" style="margin:0">
+      <b>Tap</b> — left click<br>
+      <b>Double-tap</b> — double click<br>
+      <b>Long-press</b> — right click (hold still ~0.5s)<br>
+      <b>Drag</b> — press and drag: left-button drag (select text, move windows)<br>
+      <b>Two-finger drag</b> — move the pointer only, no button<br>
+      <b>Two-finger tap</b> — right click<br>
+      <b>Double-tap then drag</b> — press and drag starting from the first tap<br>
+      <b>Pinch</b> — zoom the view<br>
+      <b>Two-finger scroll</b> — mouse wheel
+    </p>
+  </div>
+
+  <div id="overlay">
+    <div id="overlayText">Tap <b>Connect</b> to attach to the browser display.</div>
+    <button id="overlayConnect" class="primary">Connect</button>
+  </div>
+</div>
+
+<div id="tools">
+  <button id="modeMove" aria-pressed="true" title="Two-finger drag moves the pointer">Move</button>
+  <button id="keysBtn" aria-pressed="false">Keys</button>
+  <button id="scrollBtn" aria-pressed="false" title="Drag to scroll with the wheel">Scroll</button>
+  <span class="sep"></span>
+  <button id="lclick" title="Left click at pointer">L</button>
+  <button id="rclick" title="Right click at pointer">R</button>
+  <button id="dclick" title="Double click at pointer">2×</button>
+  <span class="sep"></span>
+  <button id="helpBtn" aria-pressed="false">?</button>
+</div>
+
+<input id="ime" type="text" autocomplete="off" autocapitalize="off"
+       autocorrect="off" spellcheck="false" enterkeyhint="enter"
+       aria-label="Keyboard input for the remote browser">
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+
+const TOKEN = new URLSearchParams(location.search).get("token")
+  || localStorage.getItem("cdpManageToken") || "";
+
+// A token in the address bar lands in history and in the referrer of anything
+// the page loads. Take it out of the URL as soon as it has been read.
+if (new URLSearchParams(location.search).has("token")) {
+  const clean = new URL(location.href);
+  clean.searchParams.delete("token");
+  history.replaceState(null, "", clean);
+}
+
+// ---- gesture tuning -------------------------------------------------------
+// Long-press has to be short enough to feel deliberate but long enough not to
+// fire during a normal tap. 500 ms is the platform default on Android.
+const LONGPRESS_MS = 500;
+const DOUBLE_TAP_MS = 300;
+const MOVE_THRESHOLD = 8;   // CSS px of travel before a press becomes a drag
+const WHEEL_STEP = 40;      // px of two-finger travel per wheel notch
+
+let rfb = null;
+let RFB = null;
+let KeyTable = null;
+let keysyms = null;
+let connected = false;
+
+// Virtual pointer in framebuffer coordinates. Kept here rather than read back
+// from the canvas so it stays correct while the view is zoomed or scaled.
+const pointer = { x: 0, y: 0, known: false };
+let zoom = 1;
+
+function setStatus(text, kind) {
+  const el = $("status");
+  el.textContent = text;
+  el.className = "pill" + (kind ? " " + kind : "");
+}
+
+function showOverlay(html) {
+  const el = $("overlay");
+  if (!html) { el.hidden = true; return; }
+  el.hidden = false;
+  $("overlayText").innerHTML = html;
+}
+
+// ---------------------------------------------------------------------------
+// Coordinate conversion.
+//
+// rfb.js expects CSS pixels relative to the canvas and applies its own scale
+// (Display.absX/absY). So a touch at (clientX, clientY) must be mapped through
+// the canvas rect and then divided by the current zoom, which this page applies
+// by resizing the screen element rather than by letting noVNC scale.
+// ---------------------------------------------------------------------------
+function toCanvas(clientX, clientY) {
+  const canvas = $("screen").querySelector("canvas");
+  if (!canvas) return null;
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(r.width - 1, clientX - r.left)),
+    y: Math.max(0, Math.min(r.height - 1, clientY - r.top)),
+  };
+}
+
+function updateCursor() {
+  const el = $("cursor");
+  const canvas = $("screen").querySelector("canvas");
+  if (!canvas || !pointer.known) { el.hidden = true; return; }
+  const r = canvas.getBoundingClientRect();
+  const stage = $("stage").getBoundingClientRect();
+  el.hidden = false;
+  el.style.left = (r.left - stage.left + pointer.x) + "px";
+  el.style.top = (r.top - stage.top + pointer.y) + "px";
+}
+
+// ---------------------------------------------------------------------------
+// Mouse primitives. _handleMouseMove / _handleMouseButton are the same entry
+// points rfb.js uses internally for its own gestures, so driving them directly
+// produces identical protocol traffic.
+// ---------------------------------------------------------------------------
+function movePointer(pos) {
+  if (!rfb || !pos) return;
+  pointer.x = pos.x;
+  pointer.y = pos.y;
+  pointer.known = true;
+  rfb._handleMouseMove(pos.x, pos.y);
+  updateCursor();
+}
+
+function button(pos, mask) {
+  if (!rfb || !pos) return;
+  pointer.x = pos.x;
+  pointer.y = pos.y;
+  pointer.known = true;
+  rfb._handleMouseButton(pos.x, pos.y, mask);
+  updateCursor();
+}
+
+const LEFT = 0x1, MIDDLE = 0x2, RIGHT = 0x4, WHEEL_UP = 0x8, WHEEL_DOWN = 0x10;
+
+function click(pos, mask) {
+  button(pos, mask);
+  // Release on the next frame: some remote toolkits ignore a press and release
+  // that arrive in the same packet.
+  setTimeout(() => button(pos, 0), 30);
+}
+
+function doubleClick(pos) {
+  click(pos, LEFT);
+  setTimeout(() => click(pos, LEFT), 90);
+}
+
+function wheel(pos, notches) {
+  for (let i = 0; i < Math.abs(notches); i++) {
+    button(pos, notches > 0 ? WHEEL_DOWN : WHEEL_UP);
+    setTimeout(() => button(pos, 0), 20);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Soft keyboard.
+//
+// noVNC's own UI handles this with a hidden <input> and a string diff, because
+// Android keyboards report keyCodes inconsistently. This is the same approach:
+// the input keeps a sentinel value so a backspace always has a character to
+// delete, and each `input` event is diffed against the previous value to work
+// out what was typed.
+// ---------------------------------------------------------------------------
+const IME_SENTINEL = "__________";
+let imeLast = IME_SENTINEL;
+let imeOpen = false;
+
+function imeReset() {
+  const el = $("ime");
+  el.value = IME_SENTINEL;
+  imeLast = IME_SENTINEL;
+}
+
+function toggleKeyboard(force) {
+  const el = $("ime");
+  const want = force === undefined ? !imeOpen : force;
+  if (want) {
+    imeReset();
+    // focus() must run inside the user gesture or iOS refuses to raise the
+    // keyboard; callers invoke this from a click handler.
+    el.focus({ preventScroll: true });
+    try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* not supported */ }
+    imeOpen = true;
+  } else {
+    el.blur();
+    imeOpen = false;
+  }
+  $("kbd").setAttribute("aria-pressed", String(imeOpen));
+}
+
+function sendKeysym(keysym, code) {
+  if (!rfb) return;
+  rfb.sendKey(keysym, code, true);
+  rfb.sendKey(keysym, code, false);
+}
+
+function onImeInput(e) {
+  if (!rfb || !keysyms) return;
+  const el = e.target;
+  const now = el.value;
+
+  let newLen;
+  try { newLen = Math.max(el.selectionStart ?? now.length, now.length); }
+  catch { newLen = now.length; }
+  const oldLen = imeLast.length;
+
+  let typed = newLen - oldLen;
+  let backspaces = typed < 0 ? -typed : 0;
+
+  // A correction in the middle changes characters without changing length.
+  for (let i = 0; i < Math.min(oldLen, newLen); i++) {
+    if (now.charAt(i) !== imeLast.charAt(i)) {
+      typed = newLen - i;
+      backspaces = oldLen - i;
+      break;
+    }
+  }
+
+  for (let i = 0; i < backspaces; i++) sendKeysym(KeyTable.XK_BackSpace, "Backspace");
+  for (let i = newLen - typed; i < newLen; i++) {
+    const code = now.charCodeAt(i);
+    if (code === 10 || code === 13) continue;   // newline handled by Enter key
+    const keysym = keysyms.lookup(code);
+    if (keysym) sendKeysym(keysym, "");
+  }
+
+  // Keep the sentinel from growing without bound, and never let it empty out:
+  // an empty field gives a backspace nothing to delete.
+  if (newLen > IME_SENTINEL.length * 3 || newLen < 1) imeReset();
+  else imeLast = now;
+}
+
+// ---------------------------------------------------------------------------
+// Extra keys, with sticky modifiers.
+// ---------------------------------------------------------------------------
+const held = new Set();
+
+function tapKey(keysym, code) {
+  if (!rfb) return;
+  if (held.has(code)) {
+    rfb.sendKey(keysym, code, false);
+    held.delete(code);
+    return;
+  }
+  rfb.sendKey(keysym, code, true);
+  held.add(code);
+}
+
+function releaseAllKeys() {
+  if (!rfb) { held.clear(); return; }
+  for (const code of held) {
+    const entry = KEY_DEFS.find((k) => k.code === code);
+    if (entry) rfb.sendKey(entry.keysym, entry.code, false);
+  }
+  held.clear();
+}
+
+// Built after the modules load so KeyTable is available.
+let KEY_DEFS = [];
+function buildKeyDefs() {
+  const K = KeyTable;
+  KEY_DEFS = [
+    { label: "Ctrl", keysym: K.XK_Control_L, code: "ControlLeft", sticky: true },
+    { label: "Alt", keysym: K.XK_Alt_L, code: "AltLeft", sticky: true },
+    { label: "Shift", keysym: K.XK_Shift_L, code: "ShiftLeft", sticky: true },
+    { label: "Esc", keysym: K.XK_Escape, code: "Escape" },
+    { label: "Tab", keysym: K.XK_Tab, code: "Tab" },
+    { label: "Enter", keysym: K.XK_Return, code: "Enter" },
+    { label: "⌫", keysym: K.XK_BackSpace, code: "Backspace" },
+    { label: "Del", keysym: K.XK_Delete, code: "Delete" },
+    { label: "Space", keysym: K.XK_space, code: "Space" },
+    { label: "←", keysym: K.XK_Left, code: "ArrowLeft" },
+    { label: "↑", keysym: K.XK_Up, code: "ArrowUp" },
+    { label: "↓", keysym: K.XK_Down, code: "ArrowDown" },
+    { label: "→", keysym: K.XK_Right, code: "ArrowRight" },
+    { label: "Home", keysym: K.XK_Home, code: "Home" },
+    { label: "End", keysym: K.XK_End, code: "End" },
+    { label: "PgUp", keysym: K.XK_Page_Up, code: "PageUp" },
+    { label: "PgDn", keysym: K.XK_Page_Down, code: "PageDown" },
+    { label: "F5", keysym: K.XK_F5, code: "F5" },
+  ];
+}
+
+function buildKeyPanel() {
+  const grid = $("keyGrid");
+  grid.textContent = "";
+  for (const def of KEY_DEFS) {
+    const b = document.createElement("button");
+    b.textContent = def.label;
+    b.addEventListener("click", () => {
+      if (!rfb) return;
+      if (def.sticky) {
+        tapKey(def.keysym, def.code);
+        b.setAttribute("aria-pressed", String(held.has(def.code)));
+      } else {
+        sendKeysym(def.keysym, def.code);
+      }
+    });
+    grid.appendChild(b);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Touch layer.
+//
+// Written by hand rather than reusing noVNC's GestureHandler because that one
+// maps one-finger drag to a left-button drag and has no double-tap-then-drag,
+// no two-finger pointer move, and no two-finger wheel. This layer covers those
+// and keeps noVNC's own gesture handler out of the way by attaching in the
+// capture phase and stopping propagation.
+// ---------------------------------------------------------------------------
+const stage = $("stage");
+
+let touch = null;      // { id, startX, startY, lastX, lastY, startTime, moved, longpress }
+let longpressTimer = null;
+let secondTap = null;   // { time, x, y } while a double-tap-then-drag is armed
+let twoFinger = null;   // { startY, lastY, acc, moved, startX, startY, startTime }
+let pinch = null;       // { startDist, startZoom }
+let scrollMode = false;
+
+function cancelLongpress() {
+  if (longpressTimer) { clearTimeout(longpressTimer); longpressTimer = null; }
+}
+
+function touchPoint(t) {
+  return toCanvas(t.clientX, t.clientY);
+}
+
+function distance(a, b) {
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+}
+
+function beginPress(t, pos) {
+  touch = {
+    id: t.identifier,
+    startX: t.clientX, startY: t.clientY,
+    lastX: t.clientX, lastY: t.clientY,
+    startTime: Date.now(),
+    moved: false,
+    longpress: false,
+    startPos: pos,
+    // A second tap within the window is a double click; if it then moves, it
+    // becomes a double-tap-then-drag. Both start from the same first tap.
+    doubled: false,
+  };
+
+  if (secondTap && Date.now() - secondTap.time < DOUBLE_TAP_MS
+      && Math.hypot(t.clientX - secondTap.x, t.clientY - secondTap.y) < MOVE_THRESHOLD * 3) {
+    touch.doubled = true;
+    secondTap = null;
+  }
+
+  cancelLongpress();
+  longpressTimer = setTimeout(() => {
+    if (!touch || touch.moved || !rfb) return;
+    touch.longpress = true;
+    $("cursor").classList.add("right");
+    click(touch.startPos, RIGHT);   // long-press = right click
+  }, LONGPRESS_MS);
+}
+
+stage.addEventListener("touchstart", (e) => {
+  if (!rfb || !connected) return;
+  // Let toolbar buttons and panels behave normally.
+  if (e.target.closest("button") || e.target.closest(".panel")) return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  if (e.touches.length === 1) {
+    const t = e.changedTouches[0];
+    const pos = touchPoint(t);
+    if (!pos) return;
+    twoFinger = null;
+    pinch = null;
+    beginPress(t, pos);
+    return;
+  }
+
+  // Second finger: cancel any pending single-finger action and switch mode.
+  cancelLongpress();
+  if (touch && !touch.moved && !touch.longpress) {
+    // A second finger arriving quickly means a two-finger gesture, not a tap.
+    touch = null;
+  }
+  const a = e.touches[0], b = e.touches[1];
+  twoFinger = {
+    startX: (a.clientX + b.clientX) / 2,
+    startY: (a.clientY + b.clientY) / 2,
+    lastX: (a.clientX + b.clientX) / 2,
+    lastY: (a.clientY + b.clientY) / 2,
+    acc: 0,
+    moved: false,
+    startTime: Date.now(),
+    startDist: distance(a, b),
+  };
+  pinch = {
+    startDist: twoFinger.startDist,
+    startZoom: zoom,
+    startMidX: twoFinger.startX,
+    startMidY: twoFinger.startY,
+    // null until the first movement decides whether this is a pinch or a drag.
+    mode: null,
+  };
+}, { passive: false, capture: true });
+
+stage.addEventListener("touchmove", (e) => {
+  if (!rfb || !connected) return;
+  if (e.target.closest(".panel")) return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  if (pinch && e.touches.length >= 2) {
+    const d = distance(e.touches[0], e.touches[1]);
+    // Any two-finger movement disqualifies a tap. This has to be set here too:
+    // the pinch branch returns before the two-finger branch, so without it a
+    // two-finger drag never marks itself as moved and ends with a stray
+    // right click when the fingers lift.
+    twoFinger.moved = true;
+    // Pinch and two-finger drag cannot both apply. Decide by which signal
+    // dominates: a change in finger SPREAD is a pinch, a change in the
+    // midpoint is a drag. Whichever moves more wins, and the other is
+    // suppressed for the rest of the gesture.
+    const a = e.touches[0], b = e.touches[1];
+    const midX = (a.clientX + b.clientX) / 2, midY = (a.clientY + b.clientY) / 2;
+    const spreadDelta = Math.abs(d - pinch.startDist);
+    const midDelta = Math.hypot(midX - pinch.startMidX, midY - pinch.startMidY);
+    if (pinch.mode === null && (spreadDelta > MOVE_THRESHOLD || midDelta > MOVE_THRESHOLD)) {
+      pinch.mode = spreadDelta > midDelta ? "pinch" : "drag";
+    }
+    if (pinch.mode === "pinch" && pinch.startDist > 0) {
+      const next = Math.max(0.5, Math.min(4, pinch.startZoom * (d / pinch.startDist)));
+      // A pinch is a view operation, so it must not move the remote pointer.
+      if (Math.abs(next - zoom) > 0.01) { zoom = next; applyZoom(); }
+      return;
+    }
+    // Fall through to the two-finger drag below.
+  }
+
+  if (twoFinger && e.touches.length >= 2) {
+    const a = e.touches[0], b = e.touches[1];
+    const cx = (a.clientX + b.clientX) / 2;
+    const cy = (a.clientY + b.clientY) / 2;
+    const dy = cy - twoFinger.lastY;
+    twoFinger.lastX = cx;
+    twoFinger.lastY = cy;
+    if (Math.hypot(cx - twoFinger.startX, cy - twoFinger.startY) > MOVE_THRESHOLD) {
+      twoFinger.moved = true;
+    }
+    if (scrollMode) {
+      // Two-finger vertical travel becomes wheel notches.
+      twoFinger.acc += dy;
+      const notches = Math.trunc(twoFinger.acc / WHEEL_STEP);
+      if (notches) {
+        twoFinger.acc -= notches * WHEEL_STEP;
+        wheel(touchPoint({ clientX: cx, clientY: cy }), notches);
+      }
+    } else {
+      // Two-finger drag moves the pointer without pressing a button.
+      movePointer(touchPoint({ clientX: cx, clientY: cy }));
+    }
+    return;
+  }
+
+  if (!touch || e.touches.length !== 1) return;
+  const t = e.touches[0];
+  if (t.identifier !== touch.id) return;
+
+  const travelled = Math.hypot(t.clientX - touch.startX, t.clientY - touch.startY);
+  touch.lastX = t.clientX;
+  touch.lastY = t.clientY;
+
+  if (!touch.moved && travelled > MOVE_THRESHOLD && !touch.longpress) {
+    touch.moved = true;
+    cancelLongpress();
+    // A drag is a left-button press that stays held. If this touch was the
+    // second of a double tap, the first click already went out on the previous
+    // tap, so pressing here completes the double click and starts the drag.
+    button(touch.startPos, LEFT);
+    $("cursor").classList.add("down");
+  }
+
+  if (touch.moved) {
+    if (scrollMode) {
+      const dy = t.clientY - touch.lastY;
+      touch.acc = (touch.acc || 0) + dy;
+      const notches = Math.trunc(touch.acc / WHEEL_STEP);
+      if (notches) {
+        touch.acc -= notches * WHEEL_STEP;
+        wheel(touchPoint(t), notches);
+      }
+    } else {
+      movePointer(touchPoint(t));
+    }
+  }
+}, { passive: false, capture: true });
+
+function endTouch(e) {
+  if (!rfb || !connected) return;
+  if (e.target.closest(".panel")) return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  // Two-finger gesture ending.
+  //
+  // Fingers lift one at a time, so this runs twice: once with one finger still
+  // down and once when the last one leaves. The right click must only fire on
+  // the LAST lift, otherwise every two-finger drag ends with a stray context
+  // menu. That is why the guard is e.touches.length === 0 and not < 2.
+  if (twoFinger && e.touches.length < 2) {
+    const quick = Date.now() - twoFinger.startTime < LONGPRESS_MS;
+    if (!twoFinger.moved && quick && e.touches.length === 0) {
+      click(touchPoint({ clientX: twoFinger.startX, clientY: twoFinger.startY }), RIGHT);
+    }
+    if (e.touches.length === 0) { twoFinger = null; pinch = null; }
+    return;
+  }
+
+  if (!touch) return;
+  const t = Array.from(e.changedTouches).find((c) => c.identifier === touch.id);
+  if (!t) return;
+
+  cancelLongpress();
+  const pos = touchPoint(t);
+
+  if (touch.longpress) {
+    // The right click already fired on the timer.
+    $("cursor").classList.remove("right");
+  } else if (touch.moved) {
+    button(pos, 0);                      // release the drag
+    $("cursor").classList.remove("down");
+  } else {
+    // A clean tap. If it was the second tap of a pair, it is the second click
+    // of a double click; otherwise arm the double-tap window.
+    click(pos, LEFT);
+    if (touch.doubled) {
+      secondTap = null;
+    } else {
+      secondTap = { time: Date.now(), x: t.clientX, y: t.clientY };
+      setTimeout(() => {
+        if (secondTap && Date.now() - secondTap.time >= DOUBLE_TAP_MS) secondTap = null;
+      }, DOUBLE_TAP_MS + 20);
+    }
+  }
+  touch = null;
+}
+
+stage.addEventListener("touchend", endTouch, { passive: false, capture: true });
+stage.addEventListener("touchcancel", (e) => {
+  cancelLongpress();
+  if (touch && touch.moved) button(touchPoint(e.changedTouches[0] || { clientX: touch.lastX, clientY: touch.lastY }), 0);
+  touch = null;
+  twoFinger = null;
+  pinch = null;
+  $("cursor").classList.remove("down", "right");
+}, { passive: false, capture: true });
+
+// A clean second tap completes a double click, and a second tap that then
+// moves becomes a double-tap-then-drag. Both are handled in beginPress and
+// endTouch, so no separate listener is needed here.
+
+// ---------------------------------------------------------------------------
+// Zoom.
+//
+// No CSS transform: a transformed canvas would be clipped by its container with
+// no way to reach the rest of the framebuffer. Instead the screen element is
+// resized and rfb's own clipViewport mode scrolls it. Display.absX/absY add the
+// scroll offset, so pointer coordinates stay correct at any zoom and pan.
+// ---------------------------------------------------------------------------
+function applyZoom() {
+  const screen = $("screen");
+  const stage = $("stage");
+  // Base size is whatever the framebuffer is; noVNC fills it at 1:1 when
+  // scaleViewport is off.
+  const w = screen.scrollWidth || screen.firstElementChild?.width || stage.clientWidth;
+  const h = screen.scrollHeight || screen.firstElementChild?.height || stage.clientHeight;
+  screen.style.width = Math.round(w * zoom) + "px";
+  screen.style.height = Math.round(h * zoom) + "px";
+  updateCursor();
+}
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+async function meta() {
+  const res = await fetch("/api/stream", {
+    headers: TOKEN ? { authorization: "Bearer " + TOKEN } : {},
+  });
+  if (res.status === 401) throw new Error("token rejected — open / and set the token first");
+  if (!res.ok) throw new Error("meta failed: HTTP " + res.status);
+  return res.json();
+}
+
+async function connect() {
+  try {
+    setStatus("connecting", "");
+    $("connect").disabled = true;
+    showOverlay("Connecting…");
+
+    if (!RFB) {
+      const [rfbMod, keyMod, symMod] = await Promise.all([
+        import("/novnc/core/rfb.js"),
+        import("/novnc/core/input/keysym.js"),
+        import("/novnc/core/input/keysymdef.js"),
+      ]);
+      RFB = rfbMod.default;
+      KeyTable = keyMod.default;
+      keysyms = symMod.default;
+      buildKeyDefs();
+      buildKeyPanel();
+    }
+
+    const info = await meta();
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = proto + "//" + location.host + info.vncPath
+      + "?token=" + encodeURIComponent(TOKEN);
+
+    rfb = new RFB($("screen"), url, {
+      wsProtocols: ["binary"],
+      shared: true,
+      viewOnly: false,
+      // clipViewport without scaleViewport is what makes zoom possible: the
+      // canvas renders at 1:1 and the screen element scrolls, and Display.absX
+      // /absY add the scroll offset so pointer coordinates stay correct.
+      clipViewport: true,
+      scaleViewport: false,
+      resizeSession: false,
+      showDotCursor: false,     // this page draws its own larger cursor
+      background: "#0b0d10",
+    });
+
+    // The soft keyboard must not be stolen by the canvas.
+    rfb.focusOnClick = false;
+
+    rfb.addEventListener("connect", () => {
+      connected = true;
+      setStatus("connected", "ok");
+      showOverlay(null);
+      $("connect").disabled = true;
+      $("connect").textContent = "Connected";
+      $("cursor").hidden = false;
+    });
+    rfb.addEventListener("disconnect", () => {
+      connected = false;
+      rfb = null;
+      touch = null;
+      twoFinger = null;
+      pinch = null;
+      held.clear();
+      setStatus("disconnected", "bad");
+      showOverlay('Disconnected. Tap <b>Connect</b> to reattach.');
+      $("connect").disabled = false;
+      $("connect").textContent = "Connect";
+      $("cursor").hidden = true;
+    });
+    rfb.addEventListener("credentialsrequired", () => rfb.sendCredentials({ password: "" }));
+    rfb.addEventListener("securityfailure", (e) => {
+      setStatus("security failure", "bad");
+      showOverlay('<span class="err">VNC security handshake failed: '
+        + (e.detail?.reason ?? "unknown") + "</span>");
+      $("connect").disabled = false;
+    });
+    // Keep the on-screen cursor glued to the canvas when the view changes.
+    rfb.addEventListener("desktopresize", () => setTimeout(updateCursor, 50));
+  } catch (err) {
+    setStatus("error", "bad");
+    showOverlay('<span class="err">' + String(err.message || err) + "</span>");
+    $("connect").disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Controls
+// ---------------------------------------------------------------------------
+$("connect").addEventListener("click", connect);
+$("overlayConnect").addEventListener("click", connect);
+
+$("kbd").addEventListener("click", () => toggleKeyboard());
+$("ime").addEventListener("input", onImeInput);
+$("ime").addEventListener("blur", () => {
+  imeOpen = false;
+  $("kbd").setAttribute("aria-pressed", "false");
+});
+
+// Keys typed on a hardware keyboard go straight through.
+$("ime").addEventListener("keydown", (e) => {
+  if (!rfb || !KeyTable) return;
+  const map = {
+    Enter: [KeyTable.XK_Return, "Enter"],
+    Tab: [KeyTable.XK_Tab, "Tab"],
+    Escape: [KeyTable.XK_Escape, "Escape"],
+    ArrowLeft: [KeyTable.XK_Left, "ArrowLeft"],
+    ArrowUp: [KeyTable.XK_Up, "ArrowUp"],
+    ArrowRight: [KeyTable.XK_Right, "ArrowRight"],
+    ArrowDown: [KeyTable.XK_Down, "ArrowDown"],
+  };
+  const hit = map[e.key];
+  if (hit) {
+    e.preventDefault();
+    sendKeysym(hit[0], hit[1]);
+  }
+});
+
+function togglePanel(id, btn) {
+  const panel = $(id);
+  const other = id === "keysPanel" ? "helpPanel" : "keysPanel";
+  $(other).hidden = true;
+  const open = panel.hidden;
+  panel.hidden = !open;
+  $(btn).setAttribute("aria-pressed", String(open));
+  const otherBtn = id === "keysPanel" ? "helpBtn" : "keysBtn";
+  $(otherBtn).setAttribute("aria-pressed", "false");
+}
+
+$("keysBtn").addEventListener("click", () => togglePanel("keysPanel", "keysBtn"));
+$("helpBtn").addEventListener("click", () => togglePanel("helpPanel", "helpBtn"));
+
+$("scrollBtn").addEventListener("click", () => {
+  scrollMode = !scrollMode;
+  $("scrollBtn").setAttribute("aria-pressed", String(scrollMode));
+  $("mode").textContent = scrollMode ? "scroll" : "move";
+});
+
+$("modeMove").addEventListener("click", () => {
+  scrollMode = false;
+  $("scrollBtn").setAttribute("aria-pressed", "false");
+  $("mode").textContent = "move";
+});
+
+$("lclick").addEventListener("click", () => pointer.known && click({ x: pointer.x, y: pointer.y }, LEFT));
+$("rclick").addEventListener("click", () => pointer.known && click({ x: pointer.x, y: pointer.y }, RIGHT));
+$("dclick").addEventListener("click", () => pointer.known && doubleClick({ x: pointer.x, y: pointer.y }));
+
+$("full").addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen?.();
+});
+
+// Stop the browser from zooming the whole page on a double tap or pinch
+// outside the canvas, and from opening a context menu on a long press.
+document.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
+document.addEventListener("contextmenu", (e) => e.preventDefault());
+window.addEventListener("resize", updateCursor);
+window.visualViewport?.addEventListener("resize", updateCursor);
+
+// Never leave a modifier stuck down across a disconnect.
+window.addEventListener("pagehide", releaseAllKeys);
+
+if (!TOKEN) {
+  showOverlay('No token found. Open <code>/</code>, set the token, then reload this page.');
+  $("connect").disabled = true;
+  $("overlayConnect").disabled = true;
+}
+</script>
+</body>
+</html>

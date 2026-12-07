@@ -1,0 +1,79 @@
+# cdp-manage browser stack.
+#
+# network_mode: host is deliberate, not laziness. The host already restricts
+# tcp/9300 with an iptables allowlist in the INPUT chain
+# (/usr/local/sbin/cdp-9300-allowlist.sh, replayed by a systemd unit). A
+# published Docker port is DNAT'd in PREROUTING and forwarded, so it never
+# traverses INPUT and that allowlist would silently stop applying. With host
+# networking, cdp-manage binds 9300 itself and the verified firewall keeps
+# working unchanged.
+#
+# It also keeps Open WebUI's external web loader working: that points at
+# http://172.19.0.1:9300/api/loader, i.e. the docker bridge address of the
+# host. A published-port setup would have to rewire that.
+#
+# Consequence to respect: CDP (9222) and x11vnc (5901) must stay bound to
+# 127.0.0.1 inside the container. On host networking, 0.0.0.0 there would be
+# the real LAN with no authentication at all.
+name: cdp-manage
+
+services:
+  cdp-manage:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Bump this one line and rebuild to upgrade Chrome.
+        CHROME_VERSION: ${CHROME_VERSION:-158.0.8127.107-1}
+    image: cdp-manage:${CDP_MANAGE_TAG:-local}
+    container_name: cdp-manage
+    restart: unless-stopped
+    network_mode: host
+    # REQUIRED for Chrome's sandbox, not a convenience. Docker's default seccomp
+    # profile blocks the namespace syscalls the setuid sandbox needs, and Chrome
+    # dies at startup with "failed to move to new namespaces" / zygote exit 82.
+    # The tempting shortcut is --no-sandbox, but the host script deliberately
+    # keeps the sandbox on because some bot detectors probe for it being off -
+    # so unconfine seccomp and keep the sandbox, rather than lose stealth.
+    security_opt:
+      - seccomp=unconfined
+    # Xvfb writes its framebuffer here for /api/desktop/screenshot, and Chrome
+    # uses it instead of /dev/shm (--disable-dev-shm-usage).
+    tmpfs:
+      - /tmp:size=512m
+    volumes:
+      # The Chrome profile. Keep it on a named volume: an unclean stop is the
+      # usual cause of a wedged profile, and a volume is easy to reset.
+      - cdp-profile:/profile
+    environment:
+      MGMT_BIND: "0.0.0.0"
+      MGMT_PORT: "9300"
+      CDP_HTTP: "http://127.0.0.1:9222"
+      MGMT_DISPLAY: ":95"
+      MGMT_DISPLAY_SIZE: "1400x900"
+      MGMT_NOVNC_DIR: "/novnc"
+      MGMT_VNC_TARGET: "127.0.0.1:5901"
+      MGMT_FBFILE: "/tmp/xvfb/Xvfb_screen0"
+      MGMT_MAX_TABS: "${MGMT_MAX_TABS:-10}"
+      # Loaded from .env, which is chmod 600 and never committed.
+      MGMT_TOKEN: ${MGMT_TOKEN:?set MGMT_TOKEN in .env}
+    # The browser plus an X server is the memory-hungry part. Reservation is
+    # what the scheduler promises; the limit is where the kernel kills it.
+    mem_reservation: 512m
+    mem_limit: 2g
+    # Chrome is multi-process and its threads want more than the default 64.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    # Long enough for Chrome's first start on a cold profile.
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  cdp-profile:
+    name: cdp-manage-profile

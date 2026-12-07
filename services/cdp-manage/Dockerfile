@@ -1,0 +1,77 @@
+# cdp-manage browser stack: real GUI Chrome on Xvfb + x11vnc, CDP on 127.0.0.1.
+#
+# Why stock Chrome and not Chromium / Chrome for Testing:
+#   Client Hints brand order is a fingerprint. Stock Chrome reports
+#   ['Chromium', 'Not.A/Brand', 'Google Chrome']; Chrome for Testing reports
+#   ['Google Chrome', 'Chromium', 'Not_A Brand'] - the underscore is the
+#   automation tell. Chromium-only images drop 'Google Chrome' entirely, which
+#   is just as detectable. Sites that read Client Hints challenge those builds
+#   where stock Chrome passes.
+#
+# Chrome version is a build ARG, so an upgrade is one line + rebuild. Pin it:
+# `latest` would silently change the browser under running automation.
+ARG CHROME_VERSION=158.0.8127.107-1
+
+FROM node:22-bookworm-slim
+
+ARG CHROME_VERSION
+ARG DEBIAN_FRONTEND=noninteractive
+
+# One layer, and no ffmpeg: Xvfb's -fbdir writes the framebuffer as an XWD
+# file that server.mjs reads directly and encodes to PNG with Node's zlib.
+# ffmpeg measured +441 MB for that one endpoint; xwd was another subprocess.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl gnupg xvfb x11vnc fonts-liberation fonts-noto-cjk \
+ && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
+      | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
+ && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" \
+      > /etc/apt/sources.list.d/google-chrome.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      "google-chrome-stable=${CHROME_VERSION}" \
+ && rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/google-chrome.list
+
+# Run as a non-root user. The base image already ships `node` at uid/gid 1000,
+# so create nothing: that uid is also the host's `server` user, which means the
+# profile volume mounted from the host needs no ownership fixups.
+RUN mkdir -p /profile /app /novnc \
+ && chown -R node:node /profile /app
+
+# noVNC core only. app/ (its own control-bar UI) is not needed: the mobile and
+# desktop pages drive rfb.js directly. Vendor the ESM source from the distro
+# package - the npm tarball is transpiled to CommonJS and would not load in a
+# browser at all.
+#
+# server.mjs imports ./agent-api.mjs, so both must land in /app together or the
+# import fails at startup. Copy them explicitly rather than COPY . so that a
+# stray file in the service directory (a backup, a log, a local .env) cannot end
+# up in the image.
+COPY --chown=node:node novnc/ /novnc/
+COPY --chown=node:node server.mjs agent-api.mjs /app/
+COPY --chown=node:node public/ /app/public/
+COPY --chown=node:node entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+# npm/yarn are build-time tools; nothing here installs packages at runtime
+# (server.mjs is zero-dependency, Node built-ins only). Dropping them is pure
+# saving and keeps the runtime image from carrying a package manager.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/yarn /usr/local/bin/yarnpkg \
+           /opt/yarn* /usr/local/share/.cache 2>/dev/null; \
+    npm --version >/dev/null 2>&1 && echo "npm still present" || echo "npm removed"
+
+USER node
+WORKDIR /app
+
+ENV HOME=/home/node \
+    DISPLAY=:95 \
+    MGMT_NOVNC_DIR=/novnc \
+    MGMT_FBFILE=/tmp/xvfb/Xvfb_screen0 \
+    MGMT_DISPLAY_SIZE=1400x900
+
+EXPOSE 9300
+HEALTHCHECK --interval=20s --timeout=5s --start-period=45s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:9300/healthz || exit 1
+
+ENTRYPOINT ["/entrypoint.sh"]

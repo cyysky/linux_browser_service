@@ -1,0 +1,20 @@
+# Build context exclusions. The context is this directory, so keep anything
+# that is not needed to build the image out of the tarball.
+.git
+.gitignore
+*.log
+.env
+.env.*
+node_modules
+npm-debug.log*
+# Live profile / runtime leftovers from the systemd deployment
+profile
+chrome-profile
+*.pid
+*.swp
+.DS_Store
+# Keep the image reproducible: the pre-docker backup and the test harness are
+# not part of the runtime.
+server.mjs.pre-docker-*
+test-mobile.mjs
+README.md
