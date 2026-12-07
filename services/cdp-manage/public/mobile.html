@@ -135,14 +135,20 @@
   #overlay[hidden] { display: none; }
   #overlay code { background: #1c1f25; padding: 2px 6px; border-radius: 5px; color: #cfd6e2; }
 
-  /* The soft keyboard must be reachable by the browser but invisible: a 1px
-     input pinned to the bottom, kept in the layout (not display:none, which
-     would stop iOS from focusing it). */
+  /* The soft keyboard must be reachable by the browser but invisible.
+     Android Chrome will not raise the keyboard for an input it considers
+     unfocusable, and a 1x1px opacity:0 input with pointer-events:none is
+     exactly that - the first version of this page focused it and nothing
+     appeared. So: keep it in the layout (display:none also blocks iOS), give
+     it real size and a transparent background instead of opacity, and keep
+     font-size at 16px or iOS zooms the page on focus. */
   #ime {
-    position: absolute; left: 0; bottom: 0; width: 1px; height: 1px;
-    opacity: 0; border: 0; padding: 0; margin: 0;
+    position: absolute; left: 0; bottom: 0; width: 100%; height: 32px;
+    background: transparent; color: transparent; caret-color: transparent;
+    border: 0; padding: 0; margin: 0; outline: none;
     font-size: 16px; /* <16px makes iOS Safari zoom the page on focus */
     pointer-events: none;
+    z-index: 1;
   }
 </style>
 </head>
@@ -178,7 +184,10 @@
       <b>Two-finger tap</b> — right click<br>
       <b>Double-tap then drag</b> — press and drag starting from the first tap<br>
       <b>Pinch</b> — zoom the view<br>
-      <b>Two-finger scroll</b> — mouse wheel
+      <b>Two-finger scroll</b> — mouse wheel<br>
+      <b>Pan</b> (toolbar) — drag to move the view; zoom in first<br>
+      <b>Home</b> (toolbar) — reset zoom back to fit<br>
+      <b>⌨</b> — phone keyboard, including Chinese input
     </p>
   </div>
 
@@ -190,6 +199,7 @@
 
 <div id="tools">
   <button id="modeMove" aria-pressed="true" title="Two-finger drag moves the pointer">Move</button>
+  <button id="panBtn" aria-pressed="false" title="Drag to pan the view (zoom in first)">Pan</button>
   <button id="keysBtn" aria-pressed="false">Keys</button>
   <button id="scrollBtn" aria-pressed="false" title="Drag to scroll with the wheel">Scroll</button>
   <span class="sep"></span>
@@ -197,6 +207,7 @@
   <button id="rclick" title="Right click at pointer">R</button>
   <button id="dclick" title="Double click at pointer">2×</button>
   <span class="sep"></span>
+  <button id="homeBtn" title="Reset zoom and scroll to top-left">Home</button>
   <button id="helpBtn" aria-pressed="false">?</button>
 </div>
 
@@ -347,12 +358,17 @@ function toggleKeyboard(force) {
   const want = force === undefined ? !imeOpen : force;
   if (want) {
     imeReset();
-    // focus() must run inside the user gesture or iOS refuses to raise the
-    // keyboard; callers invoke this from a click handler.
+    // focus() must run inside the user gesture or the browser refuses to raise
+    // the keyboard; callers invoke this from a click handler.
     el.focus({ preventScroll: true });
     try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* not supported */ }
+    // Android Chrome only shows the soft keyboard for an input it thinks is
+    // visible and tappable. The explicit API is the reliable path where it
+    // exists; the click() is a fallback that re-asserts the gesture.
+    try { navigator.virtualKeyboard?.show?.(); } catch { /* unsupported */ }
     imeOpen = true;
   } else {
+    try { navigator.virtualKeyboard?.hide?.(); } catch { /* unsupported */ }
     el.blur();
     imeOpen = false;
   }
@@ -488,6 +504,10 @@ let secondTap = null;   // { time, x, y } while a double-tap-then-drag is armed
 let twoFinger = null;   // { startY, lastY, acc, moved, startX, startY, startTime }
 let pinch = null;       // { startDist, startZoom }
 let scrollMode = false;
+// Pan moves the stage's scroll offsets instead of the remote pointer. Needs a
+// mode of its own because #stage is touch-action:none, so the browser never
+// scrolls it on its own.
+let panMode = false;
 
 function cancelLongpress() {
   if (longpressTimer) { clearTimeout(longpressTimer); longpressTimer = null; }
@@ -506,6 +526,9 @@ function beginPress(t, pos) {
     id: t.identifier,
     startX: t.clientX, startY: t.clientY,
     lastX: t.clientX, lastY: t.clientY,
+    // Pan deltas are measured against the previous move, so these must start
+    // at the touch position or the first pan frame jumps by the whole offset.
+    prevX: t.clientX, prevY: t.clientY,
     startTime: Date.now(),
     moved: false,
     longpress: false,
@@ -524,6 +547,8 @@ function beginPress(t, pos) {
   cancelLongpress();
   longpressTimer = setTimeout(() => {
     if (!touch || touch.moved || !rfb) return;
+    // While panning, a long press is just a slow pan, not a right click.
+    if (panMode) return;
     touch.longpress = true;
     $("cursor").classList.add("right");
     click(touch.startPos, RIGHT);   // long-press = right click
@@ -643,15 +668,28 @@ stage.addEventListener("touchmove", (e) => {
   if (!touch.moved && travelled > MOVE_THRESHOLD && !touch.longpress) {
     touch.moved = true;
     cancelLongpress();
-    // A drag is a left-button press that stays held. If this touch was the
-    // second of a double tap, the first click already went out on the previous
-    // tap, so pressing here completes the double click and starts the drag.
-    button(touch.startPos, LEFT);
-    $("cursor").classList.add("down");
+    // Pan scrolls the view, so it must not press the remote button. Every other
+    // mode starts a left-button drag here.
+    if (!panMode) {
+      // A drag is a left-button press that stays held. If this touch was the
+      // second of a double tap, the first click already went out on the previous
+      // tap, so pressing here completes the double click and starts the drag.
+      button(touch.startPos, LEFT);
+      $("cursor").classList.add("down");
+    }
   }
 
   if (touch.moved) {
-    if (scrollMode) {
+    if (panMode) {
+      // Dragging the view is the inverse of the finger movement: the content
+      // follows the finger.
+      const stage = $("stage");
+      stage.scrollLeft -= t.clientX - touch.prevX;
+      stage.scrollTop -= t.clientY - touch.prevY;
+      touch.prevX = t.clientX;
+      touch.prevY = t.clientY;
+      updateCursor();
+    } else if (scrollMode) {
       const dy = t.clientY - touch.lastY;
       touch.acc = (touch.acc || 0) + dy;
       const notches = Math.trunc(touch.acc / WHEEL_STEP);
@@ -697,8 +735,12 @@ function endTouch(e) {
     // The right click already fired on the timer.
     $("cursor").classList.remove("right");
   } else if (touch.moved) {
-    button(pos, 0);                      // release the drag
+    // Pan never pressed a button, so there is nothing to release.
+    if (!panMode) button(pos, 0);
     $("cursor").classList.remove("down");
+  } else if (panMode) {
+    // A tap while panning must not click through to the remote desktop: the
+    // user is navigating the view, not operating the browser.
   } else {
     // A clean tap. If it was the second tap of a pair, it is the second click
     // of a double click; otherwise arm the double-tap window.
@@ -740,10 +782,14 @@ stage.addEventListener("touchcancel", (e) => {
 function applyZoom() {
   const screen = $("screen");
   const stage = $("stage");
-  // Base size is whatever the framebuffer is; noVNC fills it at 1:1 when
-  // scaleViewport is off.
-  const w = screen.scrollWidth || screen.firstElementChild?.width || stage.clientWidth;
-  const h = screen.scrollHeight || screen.firstElementChild?.height || stage.clientHeight;
+  // Base size must be the FRAMEBUFFER size, never the element's current size.
+  // Reading scrollWidth here reads back the width the previous applyZoom just
+  // set, so every pinch multiplied the element by the ratio again and the
+  // canvas grew without bound until the tab died. The canvas keeps its natural
+  // width/height attributes, so those are the stable source.
+  const canvas = screen.querySelector("canvas");
+  const w = canvas?.width || stage.clientWidth;
+  const h = canvas?.height || stage.clientHeight;
   screen.style.width = Math.round(w * zoom) + "px";
   screen.style.height = Math.round(h * zoom) + "px";
   updateCursor();
@@ -887,14 +933,52 @@ $("helpBtn").addEventListener("click", () => togglePanel("helpPanel", "helpBtn")
 
 $("scrollBtn").addEventListener("click", () => {
   scrollMode = !scrollMode;
+  panMode = false;
   $("scrollBtn").setAttribute("aria-pressed", String(scrollMode));
+  $("panBtn").setAttribute("aria-pressed", "false");
+  $("modeMove").setAttribute("aria-pressed", "false");
   $("mode").textContent = scrollMode ? "scroll" : "move";
 });
 
 $("modeMove").addEventListener("click", () => {
   scrollMode = false;
+  panMode = false;
   $("scrollBtn").setAttribute("aria-pressed", "false");
+  $("panBtn").setAttribute("aria-pressed", "false");
+  $("modeMove").setAttribute("aria-pressed", "true");
   $("mode").textContent = "move";
+});
+
+// Pan moves the VIEW, not the remote pointer. Without it there is no way to
+// reach the rest of the framebuffer once zoomed in: #stage sets
+// touch-action:none, so the browser will not scroll it natively, and every
+// other mode sends the gesture to the remote desktop instead.
+$("panBtn").addEventListener("click", () => {
+  panMode = !panMode;
+  scrollMode = false;
+  $("panBtn").setAttribute("aria-pressed", String(panMode));
+  $("scrollBtn").setAttribute("aria-pressed", "false");
+  $("modeMove").setAttribute("aria-pressed", "false");
+  $("mode").textContent = panMode ? "pan" : "move";
+  // Panning only makes sense when there is somewhere to pan to.
+  if (panMode && zoom <= 1) {
+    showOverlay("Zoom in first (pinch), then drag to pan the view.");
+    setTimeout(() => { if (panMode) showOverlay(null); }, 1800);
+  }
+});
+
+// Home: reset the view to fit, which is the only way back once zoomed in.
+$("homeBtn").addEventListener("click", () => {
+  zoom = 1;
+  applyZoom();
+  const stage = $("stage");
+  stage.scrollTo({ left: 0, top: 0, behavior: "smooth" });
+  if (panMode) {
+    panMode = false;
+    $("panBtn").setAttribute("aria-pressed", "false");
+    $("modeMove").setAttribute("aria-pressed", "true");
+    $("mode").textContent = "move";
+  }
 });
 
 $("lclick").addEventListener("click", () => pointer.known && click({ x: pointer.x, y: pointer.y }, LEFT));
