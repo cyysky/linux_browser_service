@@ -973,6 +973,15 @@ async function route(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
+  // Browsers request /favicon.ico on their own for every page load. Without
+  // this it 404s, which puts a console error on every dashboard and mobile
+  // session and makes an agent's error check look like a real failure.
+  // 204 is the cheapest honest answer: there is no icon to serve.
+  if (url.pathname === "/favicon.ico") {
+    res.writeHead(204, { "cache-control": "public, max-age=86400" });
+    return res.end();
+  }
+
   // ---- pages + desktop view: static HTML, then noVNC's own ES modules -----
   // The three pages are served by one branch: each is a static file in public/,
   // so a new page does not need another copy of the same boilerplate.
