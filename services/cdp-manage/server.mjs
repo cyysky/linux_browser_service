@@ -32,7 +32,7 @@
 //   MGMT_LOADER_MAX_URLS  /api/loader URLs per call   (default 50)
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile, open } from "node:fs/promises";
+import { readFile, open, mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { dirname, extname, join, normalize, sep } from "node:path";
@@ -440,6 +440,225 @@ async function evaluate(targetId, expression, { awaitPromise = false, timeoutMs 
     throw new HttpError(422, text);
   }
   return result?.value;
+}
+
+// ---------------------------------------------------------------------------
+// Raw CDP passthrough.
+//
+// Every gap hit while driving the AIA eClaims portal traced back to one thing:
+// the API exposed only fixed-shape actions, so anything the portal needed that
+// was not already wrapped had to be reimplemented client-side. This sends one
+// arbitrary CDP method on a tab's session, which makes the surface complete -
+// Input.dispatchMouseEvent, DOM.setFileInputFiles, Browser.setDownloadBehavior,
+// Network.*, Storage.*, all of it.
+// ---------------------------------------------------------------------------
+
+const CDP_METHOD_RE = /^[A-Za-z][A-Za-z0-9]*\.[A-Za-z][A-Za-z0-9]*$/;
+
+async function cdpSend(targetId, method, params = {}, timeoutMs) {
+  const sessionId = await cdp.attach(targetId);
+  return cdp.send(method, params, sessionId, timeoutMs);
+}
+
+// ---------------------------------------------------------------------------
+// Real input events.
+//
+// Angular's app-select-dropdown ignores element.click() entirely: it only
+// reacts to a genuine press/release pair at real coordinates. A click helper
+// that skips the mouseMoved step leaves bs-datepicker stuck on hover, which is
+// why the date control needed three separate events to register one pick.
+// ---------------------------------------------------------------------------
+
+async function elementBox(targetId, selector) {
+  const box = await evaluate(targetId, `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const r = el.getBoundingClientRect();
+    return {
+      x: r.left, y: r.top, width: r.width, height: r.height,
+      inView: r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth,
+      disabled: el.disabled === true || el.getAttribute("aria-disabled") === "true",
+      tag: el.tagName.toLowerCase(),
+    };
+  })()`);
+  if (!box) throw new HttpError(404, `no element matches ${selector}`);
+  return box;
+}
+
+// A background tab receives no real input: Chrome dispatches Input.* events
+// against the foreground target, so a click on a hidden tab returns coordinates
+// and changes nothing. Measured: visibilityState "hidden" -> handler never ran,
+// same call after Target.activateTarget -> handler ran. Focusing first is the
+// fix; it costs focus but the alternative is a click that silently does nothing.
+async function ensureForeground(targetId) {
+  const state = await evaluate(targetId, "document.visibilityState");
+  if (state === "visible") return { focused: false, visibilityState: state };
+  await cdp.call("Target.activateTarget", { targetId });
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const now = await evaluate(targetId, "document.visibilityState");
+    if (now === "visible") return { focused: true, visibilityState: now };
+    await sleep(50);
+  }
+  throw new HttpError(409, "tab stayed hidden after activating it", {
+    visibilityState: state,
+    hint:
+      "Another tab or window holds focus, so real input events cannot reach this one. "
+      + "Close or activate the tab holding focus, or use /eval to click in JS instead.",
+  });
+}
+
+async function mouseClick(targetId, { x, y, button = "left", clickCount = 1, steps = 1 } = {}) {
+  const sessionId = await cdp.attach(targetId);
+  const point = { x, y, button, clickCount };
+  // mouseMoved first, then press, then release. Dropping the move leaves
+  // bs-datepicker on hover only and the pick silently does nothing.
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" }, sessionId);
+  for (let i = 0; i < steps; i++) {
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...point }, sessionId);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point }, sessionId);
+  }
+  return { x, y, button, clickCount, steps };
+}
+
+async function typeText(targetId, text, { delayMs = 0 } = {}) {
+  await ensureForeground(targetId);
+  const sessionId = await cdp.attach(targetId);
+  for (const ch of text) {
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", text: ch, unmodifiedText: ch }, sessionId);
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", text: ch, unmodifiedText: ch }, sessionId);
+    if (delayMs > 0) await sleep(delayMs);
+  }
+  return { typed: text.length };
+}
+
+const KEYS = {
+  Enter: { windowsVirtualKeyCode: 13, key: "Enter", code: "Enter", text: "\r" },
+  Tab: { windowsVirtualKeyCode: 9, key: "Tab", code: "Tab" },
+  Escape: { windowsVirtualKeyCode: 27, key: "Escape", code: "Escape" },
+  Backspace: { windowsVirtualKeyCode: 8, key: "Backspace", code: "Backspace" },
+  ArrowDown: { windowsVirtualKeyCode: 40, key: "ArrowDown", code: "ArrowDown" },
+  ArrowUp: { windowsVirtualKeyCode: 38, key: "ArrowUp", code: "ArrowUp" },
+  Space: { windowsVirtualKeyCode: 32, key: " ", code: "Space", text: " " },
+};
+
+async function pressKey(targetId, key) {
+  const spec = KEYS[key];
+  if (!spec) {
+    throw new HttpError(400, `unsupported key ${key}`, {
+      supported: Object.keys(KEYS),
+    });
+  }
+  await ensureForeground(targetId);
+  const sessionId = await cdp.attach(targetId);
+  // Tab is what moves Angular's form past ng-untouched, which is what keeps
+  // the NEXT button disabled; without it the button never enables.
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", ...spec }, sessionId);
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...spec }, sessionId);
+  return { key };
+}
+
+// ---------------------------------------------------------------------------
+// File upload.
+//
+// DOM.setFileInputFiles needs a path the *browser process* can open, and the
+// browser runs in the container while the caller is usually on the host. Only
+// /profile is a real mount; /tmp is a tmpfs, so a file staged there vanishes.
+// That mismatch is what made a host path upload report size 0 with no error.
+// ---------------------------------------------------------------------------
+
+// Configurable so the same code runs on the host for tests; in the container
+// it defaults to the one real mount the browser process can read.
+const UPLOAD_ROOT = process.env.MGMT_UPLOAD_DIR || "/profile/uploads";
+
+async function ensureUploadDir() {
+  await mkdir(UPLOAD_ROOT, { recursive: true });
+  return UPLOAD_ROOT;
+}
+
+async function setFileInput(targetId, { selector, files }) {
+  const sessionId = await cdp.attach(targetId);
+  await cdp.send("DOM.enable", {}, sessionId);
+  const { root } = await cdp.send("DOM.getDocument", { depth: 1 }, sessionId);
+  const { nodeId } = await cdp.send("DOM.querySelector", {
+    nodeId: root.nodeId,
+    selector,
+  }, sessionId);
+  if (!nodeId) throw new HttpError(404, `no element matches ${selector}`);
+  await cdp.send("DOM.setFileInputFiles", { nodeId, files }, sessionId);
+  // The portal reports a zero size for a file it did not really receive, so
+  // read the size back rather than trusting the call's lack of an error.
+  const sizes = await evaluate(targetId, `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    return el && el.files ? Array.from(el.files).map((f) => ({ name: f.name, size: f.size })) : [];
+  })()`);
+  const total = (sizes ?? []).reduce((sum, f) => sum + f.size, 0);
+  if (total === 0) {
+    throw new HttpError(502, "file input accepted the paths but every file reads back as 0 bytes", {
+      files,
+      hint:
+        "The browser runs in the container, so the path must be readable inside it. "
+        + `${UPLOAD_ROOT} is on the cdp-profile volume; /tmp is a tmpfs and cannot see host files. `
+        + "POST the bytes to /api/files first and use the returned path.",
+      nextSteps: ["POST /api/files with {\"name\": \"...\", \"contentBase64\": \"...\"}"],
+    });
+  }
+  return { selector, files: sizes, totalBytes: total };
+}
+
+// ---------------------------------------------------------------------------
+// In-page fetch, returned to the caller.
+//
+// SAVE A COPY on the AIA receipt page is not a download button: it walks the
+// whole eClaims pager back to the login screen and voids the session, and
+// Browser.setDownloadBehavior writes nothing because /tmp is a tmpfs. Fetching
+// inside the page and returning base64 is the path that actually works.
+// ---------------------------------------------------------------------------
+
+const MAX_FETCH_BYTES = 32 * 1024 * 1024;
+
+async function pageFetch(targetId, {
+  url, method = "GET", headers = {}, body, credentials = "include", timeoutMs = 60000,
+}) {
+  if (!url) throw new HttpError(400, "url is required");
+  const result = await evaluate(targetId, `(async () => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ${Number(timeoutMs) || 60000});
+    try {
+      const init = {
+        method: ${JSON.stringify(method)},
+        headers: ${JSON.stringify(headers)},
+        credentials: ${JSON.stringify(credentials)},
+        signal: ctl.signal,
+      };
+      ${body === undefined ? "" : `init.body = ${JSON.stringify(body)};`}
+      const res = await fetch(${JSON.stringify(url)}, init);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.length > ${MAX_FETCH_BYTES}) {
+        return { ok: false, status: res.status, error: "response exceeds ${MAX_FETCH_BYTES} bytes" };
+      }
+      let binary = "";
+      const CHUNK = 0x8000;
+      for (let i = 0; i < buf.length; i += CHUNK) {
+        binary += String.fromCharCode.apply(null, buf.subarray(i, i + CHUNK));
+      }
+      return {
+        ok: res.ok,
+        status: res.status,
+        statusText: res.statusText,
+        url: res.url,
+        contentType: res.headers.get("content-type") || "",
+        bytes: buf.length,
+        base64: btoa(binary),
+      };
+    } catch (err) {
+      return { ok: false, status: 0, error: String(err && err.message || err) };
+    } finally {
+      clearTimeout(timer);
+    }
+  })()`, { awaitPromise: true, timeoutMs: (Number(timeoutMs) || 60000) + 5000 });
+  return result;
 }
 
 async function readPage(targetId, limit, waitMs = 15000) {
@@ -1275,6 +1494,36 @@ async function route(req, res, url) {
     return sendJson(res, 405, { error: `method ${method} not allowed` });
   }
 
+  // Stage host bytes where the container's Chrome can actually open them.
+  // Only /profile is a real mount; a host path handed straight to
+  // DOM.setFileInputFiles silently uploads a 0-byte file.
+  if (url.pathname === "/api/files" && method === "POST") {
+    const body = await readJson(req);
+    const name = typeof body.name === "string" ? body.name : "";
+    const b64 = typeof body.contentBase64 === "string" ? body.contentBase64 : "";
+    if (!name || !b64) {
+      return sendJson(res, 400, { error: "name and contentBase64 are required" });
+    }
+    const safe = name.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 200);
+    if (!safe || safe.startsWith(".")) {
+      return sendJson(res, 400, { error: "name has no usable characters", got: name });
+    }
+    const buf = Buffer.from(b64, "base64");
+    if (buf.length === 0) {
+      return sendJson(res, 400, { error: "contentBase64 decoded to 0 bytes" });
+    }
+    await ensureUploadDir();
+    const path = join(UPLOAD_ROOT, `${Date.now()}-${safe}`);
+    await writeFile(path, buf);
+    return sendJson(res, 201, {
+      path,
+      name: safe,
+      bytes: buf.length,
+      sha256: createHash("sha256").update(buf).digest("hex"),
+      usage: `POST /api/tabs/{tabId}/upload with {"selector":"input[type=file]","files":["${path}"]}`,
+    });
+  }
+
   if (url.pathname === "/api/tabs/close-all" && method === "POST") {
     const body = await readJson(req);
     const except = new Set(Array.isArray(body.except) ? body.except : []);
@@ -1348,6 +1597,100 @@ async function route(req, res, url) {
       }
       const value = await evaluate(targetId, body.expression, { awaitPromise: Boolean(body.awaitPromise) });
       return sendJson(res, 200, { result: value ?? null });
+    }
+    // Any CDP method on this tab's session. This is the escape hatch that makes
+    // the API complete, so a portal quirk never needs a client-side workaround.
+    if (action === "cdp" && method === "POST") {
+      await requirePage(targetId);
+      const body = await readJson(req);
+      const cdpMethod = typeof body.method === "string" ? body.method : "";
+      if (!CDP_METHOD_RE.test(cdpMethod)) {
+        return sendJson(res, 400, { error: "method must look like Domain.method", got: cdpMethod });
+      }
+      const params = body.params && typeof body.params === "object" ? body.params : {};
+      const timeoutMs = clamp(Number(body.timeoutMs) || CONFIG.timeoutMs, 1000, 300000);
+      const result = await cdpSend(targetId, cdpMethod, params, timeoutMs);
+      return sendJson(res, 200, { method: cdpMethod, result });
+    }
+    // Real mouse click. Pass {selector} to click an element's centre, or
+    // {x, y} for a coordinate the caller already measured.
+    if (action === "click" && method === "POST") {
+      await requirePage(targetId);
+      const body = await readJson(req);
+      // Focus before measuring: a hidden tab does not scroll or repaint, so the
+      // box would be stale and the click would land on nothing.
+      const focus = await ensureForeground(targetId);
+      let x = Number(body.x);
+      let y = Number(body.y);
+      let box = null;
+      if (typeof body.selector === "string" && body.selector) {
+        box = await elementBox(targetId, body.selector);
+        if (box.disabled) {
+          return sendJson(res, 409, { error: "element is disabled", box });
+        }
+        x = box.x + box.width / 2;
+        y = box.y + box.height / 2;
+      }
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return sendJson(res, 400, { error: "selector or numeric x/y is required" });
+      }
+      if (x <= 0 || y <= 0 || y >= 1080 || x >= 1920) {
+        // A coordinate outside the viewport means the page scrolled after the
+        // caller measured it; clicking would land on nothing.
+        return sendJson(res, 409, { error: "coordinates fall outside the viewport", x, y, box });
+      }
+      const clicked = await mouseClick(targetId, {
+        x, y,
+        button: ["left", "middle", "right"].includes(body.button) ? body.button : "left",
+        clickCount: clamp(Number(body.clickCount) || 1, 1, 3),
+        steps: clamp(Number(body.steps) || 1, 1, 10),
+      });
+      return sendJson(res, 200, { ...clicked, box, ...focus });
+    }
+    if (action === "type" && method === "POST") {
+      await requirePage(targetId);
+      const body = await readJson(req);
+      if (typeof body.text !== "string" || !body.text) {
+        return sendJson(res, 400, { error: "text is required" });
+      }
+      const result = await typeText(targetId, body.text, {
+        delayMs: clamp(Number(body.delayMs) || 0, 0, 500),
+      });
+      return sendJson(res, 200, result);
+    }
+    if (action === "key" && method === "POST") {
+      await requirePage(targetId);
+      const body = await readJson(req);
+      return sendJson(res, 200, await pressKey(targetId, String(body.key || "")));
+    }
+    // Attach files to an <input type=file>. Paths must be readable inside the
+    // container - use /api/files to stage host bytes onto the profile volume.
+    if (action === "upload" && method === "POST") {
+      await requirePage(targetId);
+      const body = await readJson(req);
+      if (typeof body.selector !== "string" || !body.selector) {
+        return sendJson(res, 400, { error: "selector is required" });
+      }
+      const files = Array.isArray(body.files) ? body.files.filter((f) => typeof f === "string") : [];
+      if (files.length === 0) {
+        return sendJson(res, 400, { error: "files must be a non-empty array of container paths" });
+      }
+      return sendJson(res, 200, await setFileInput(targetId, { selector: body.selector, files }));
+    }
+    // Fetch inside the page and return the bytes. Works where a download does
+    // not, because the request inherits the page's session and cookies.
+    if (action === "fetch" && method === "POST") {
+      await requirePage(targetId);
+      const body = await readJson(req);
+      const result = await pageFetch(targetId, {
+        url: body.url,
+        method: typeof body.method === "string" ? body.method : "GET",
+        headers: body.headers && typeof body.headers === "object" ? body.headers : {},
+        body: body.body,
+        credentials: typeof body.credentials === "string" ? body.credentials : "include",
+        timeoutMs: clamp(Number(body.timeoutMs) || 60000, 1000, 300000),
+      });
+      return sendJson(res, result.ok ? 200 : 502, result);
     }
     if (action === "text" && method === "GET") {
       await requirePage(targetId);

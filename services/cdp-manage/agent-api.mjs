@@ -125,6 +125,13 @@ export function agentGuide({ baseUrl, authed, tabCount, maxTabs }) {
       "POST /api/tabs/{id}/navigate": "{url, wait?, timeoutMs?}",
       "POST /api/tabs/{id}/reload": "{ignoreCache?, wait?}",
       "POST /api/tabs/{id}/eval": "{expression, awaitPromise?} - run JS in the page.",
+      "POST /api/tabs/{id}/cdp": "{method, params?, timeoutMs?} - any CDP method on this tab.",
+      "POST /api/tabs/{id}/click": "{selector} or {x,y} - real mouse press/release.",
+      "POST /api/tabs/{id}/type": "{text, delayMs?} - real key events, one per character.",
+      "POST /api/tabs/{id}/key": "{key} - Enter, Tab, Escape, Backspace, arrows, Space.",
+      "POST /api/tabs/{id}/upload": "{selector, files:[container paths]} - attach to a file input.",
+      "POST /api/tabs/{id}/fetch": "{url, method?, headers?, body?} - fetch in-page, returns base64.",
+      "POST /api/files": "{name, contentBase64} - stage host bytes on the profile volume.",
       "GET /api/tabs/{id}/text": "?limit=&waitMs= - visible text, title, url, links.",
       "GET /api/tabs/{id}/screenshot": "?full=&width=&height=&format= - PNG of the page.",
       "GET /api/tabs/{id}/dialog": "Is a dialog blocking this tab?",
@@ -377,6 +384,132 @@ export const TOOLS = [
     },
     endpoint: { method: "POST", path: "/api/loader" },
   },
+  {
+    name: "send_cdp",
+    description:
+      "Send any Chrome DevTools Protocol method on a tab's session. Use this when no "
+      + "other tool fits: Input.dispatchMouseEvent, DOM.setFileInputFiles, "
+      + "Browser.setDownloadBehavior, Network.*, Storage.*, Page.*. This makes the API "
+      + "complete, so a site quirk never needs a client-side workaround.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        method: { type: "string", description: "Domain.method, e.g. Input.dispatchMouseEvent." },
+        params: { type: "object", description: "CDP params. Defaults to {}." },
+        timeoutMs: { type: "integer", description: "Default 30000, max 300000." },
+      },
+      required: ["tabId", "method"],
+    },
+    endpoint: { method: "POST", path: "/api/tabs/{tabId}/cdp" },
+  },
+  {
+    name: "click_element",
+    description:
+      "Click with a real mouse press/release at real coordinates. Use this when "
+      + "element.click() does nothing - Angular dropdowns and bs-datepicker only respond "
+      + "to a genuine press/release pair. Pass selector to click an element's centre "
+      + "(it is scrolled into view first), or x/y for coordinates you already measured.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        selector: { type: "string", description: "CSS selector. Preferred over x/y." },
+        x: { type: "number", description: "Viewport x. Use with y instead of selector." },
+        y: { type: "number", description: "Viewport y." },
+        button: { type: "string", enum: ["left", "middle", "right"], description: "Default left." },
+        clickCount: { type: "integer", description: "1 = click, 2 = double click. Default 1." },
+        steps: { type: "integer", description: "Repeat the press/release N times. Default 1." },
+      },
+      required: ["tabId"],
+    },
+    endpoint: { method: "POST", path: "/api/tabs/{tabId}/click" },
+  },
+  {
+    name: "type_text",
+    description:
+      "Type text as real key events, one per character. Use this for inputs that ignore "
+      + "a direct value assignment, and for date fields.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        text: { type: "string" },
+        delayMs: { type: "integer", description: "Pause between characters for slow forms. Default 0." },
+      },
+      required: ["tabId", "text"],
+    },
+    endpoint: { method: "POST", path: "/api/tabs/{tabId}/type" },
+  },
+  {
+    name: "press_key",
+    description:
+      "Press one named key. Tab matters: an Angular form keeps its NEXT button disabled "
+      + "until the input loses focus, and Tab is what blurs it.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        key: { type: "string", enum: ["Enter", "Tab", "Escape", "Backspace", "ArrowDown", "ArrowUp", "Space"] },
+      },
+      required: ["tabId", "key"],
+    },
+    endpoint: { method: "POST", path: "/api/tabs/{tabId}/key" },
+  },
+  {
+    name: "stage_file",
+    description:
+      "Put host bytes somewhere the container's Chrome can open them, and return the "
+      + "path. Call this before upload_file: only /profile is a real mount, /tmp is a "
+      + "tmpfs, so a host path passed straight to the file input uploads 0 bytes with no error.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Filename. Non [A-Za-z0-9._-] characters become underscores." },
+        contentBase64: { type: "string" },
+      },
+      required: ["name", "contentBase64"],
+    },
+    endpoint: { method: "POST", path: "/api/files" },
+  },
+  {
+    name: "upload_file",
+    description:
+      "Attach files to an <input type=file>. Files must be container paths from "
+      + "stage_file. The call reads the sizes back and fails loudly if every file reports "
+      + "0 bytes, because that silent case is the usual upload bug.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        selector: { type: "string", description: "CSS selector for the file input." },
+        files: { type: "array", items: { type: "string" }, description: "Container paths from stage_file." },
+      },
+      required: ["tabId", "selector", "files"],
+    },
+    endpoint: { method: "POST", path: "/api/tabs/{tabId}/upload" },
+  },
+  {
+    name: "fetch_in_page",
+    description:
+      "Fetch a URL from inside the page and get the bytes back as base64. Use this to "
+      + "retrieve a file when the download button does not work: the request inherits the "
+      + "page's cookies and session and nothing needs to land on disk. Same-origin only.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        url: { type: "string" },
+        method: { type: "string", description: "Default GET." },
+        headers: { type: "object", description: "Request headers." },
+        body: { type: "string", description: "Request body for POST/PUT." },
+        credentials: { type: "string", description: "Default include." },
+        timeoutMs: { type: "integer", description: "Default 60000, max 300000." },
+      },
+      required: ["tabId", "url"],
+    },
+    endpoint: { method: "POST", path: "/api/tabs/{tabId}/fetch" },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -570,6 +703,167 @@ export function openApi({ baseUrl, maxTabs }) {
             200: ok("Result.", { type: "object", properties: { result: {} } }),
             400: err,
             404: err,
+          },
+        },
+      },
+      "/api/tabs/{id}/cdp": {
+        post: {
+          summary: "Send any Chrome DevTools Protocol method on this tab's session.",
+          description:
+            "The escape hatch that makes the API complete. Use it when no wrapped "
+            + "endpoint fits: Input.dispatchMouseEvent, DOM.setFileInputFiles, "
+            + "Browser.setDownloadBehavior, Network.*, Storage.*, Page.*.",
+          security: sec,
+          parameters: [tabId],
+          requestBody: json({
+            type: "object",
+            properties: {
+              method: { type: "string", description: "Domain.method, e.g. Input.dispatchMouseEvent." },
+              params: { type: "object", description: "CDP params object. Defaults to {}." },
+              timeoutMs: { type: "integer", default: 30000, maximum: 300000 },
+            },
+            required: ["method"],
+          }),
+          responses: {
+            200: ok("CDP result.", { type: "object", properties: { method: { type: "string" }, result: {} } }),
+            400: err,
+            404: err,
+            502: err,
+          },
+        },
+      },
+      "/api/tabs/{id}/click": {
+        post: {
+          summary: "Real mouse click. Use this when element.click() is ignored.",
+          description:
+            "Dispatches mouseMoved, then mousePressed, then mouseReleased at real "
+            + "coordinates. Angular dropdowns and bs-datepicker ignore synthetic "
+            + "element.click() and only respond to a genuine press/release pair.",
+          security: sec,
+          parameters: [tabId],
+          requestBody: json({
+            type: "object",
+            properties: {
+              selector: { type: "string", description: "Click the centre of this element. Scrolls it into view first." },
+              x: { type: "number", description: "Explicit viewport x. Use with y instead of selector." },
+              y: { type: "number", description: "Explicit viewport y." },
+              button: { type: "string", enum: ["left", "middle", "right"], default: "left" },
+              clickCount: { type: "integer", default: 1, maximum: 3 },
+              steps: { type: "integer", default: 1, description: "Repeat the press/release this many times." },
+            },
+          }),
+          responses: {
+            200: ok("Clicked.", { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, box: { type: "object" } } }),
+            400: err,
+            404: err,
+            409: err,
+          },
+        },
+      },
+      "/api/tabs/{id}/type": {
+        post: {
+          summary: "Type text as real key events.",
+          security: sec,
+          parameters: [tabId],
+          requestBody: json({
+            type: "object",
+            properties: {
+              text: { type: "string" },
+              delayMs: { type: "integer", default: 0, description: "Pause between characters, for slow forms." },
+            },
+            required: ["text"],
+          }),
+          responses: { 200: ok("Typed.", { type: "object", properties: { typed: { type: "integer" } } }), 400: err, 404: err },
+        },
+      },
+      "/api/tabs/{id}/key": {
+        post: {
+          summary: "Press one named key.",
+          description:
+            "Tab matters: an Angular form keeps its NEXT button disabled until the "
+            + "input loses focus, and Tab is what blurs it.",
+          security: sec,
+          parameters: [tabId],
+          requestBody: json({
+            type: "object",
+            properties: {
+              key: { type: "string", enum: ["Enter", "Tab", "Escape", "Backspace", "ArrowDown", "ArrowUp", "Space"] },
+            },
+            required: ["key"],
+          }),
+          responses: { 200: ok("Pressed.", { type: "object" }), 400: err, 404: err },
+        },
+      },
+      "/api/tabs/{id}/upload": {
+        post: {
+          summary: "Attach files to an <input type=file>.",
+          description:
+            "Paths must be readable INSIDE the container: only /profile is a real mount, "
+            + "/tmp is a tmpfs. Stage host bytes with POST /api/files first and use the "
+            + "returned path. The call reads the file sizes back and fails loudly if every "
+            + "file reports 0 bytes, because that silent case is the usual upload bug.",
+          security: sec,
+          parameters: [tabId],
+          requestBody: json({
+            type: "object",
+            properties: {
+              selector: { type: "string", description: "CSS selector for the file input." },
+              files: { type: "array", items: { type: "string" }, description: "Container paths." },
+            },
+            required: ["selector", "files"],
+          }),
+          responses: {
+            200: ok("Attached.", { type: "object", properties: { files: { type: "array" }, totalBytes: { type: "integer" } } }),
+            400: err,
+            404: err,
+            502: err,
+          },
+        },
+      },
+      "/api/tabs/{id}/fetch": {
+        post: {
+          summary: "Fetch a URL from inside the page and return the bytes as base64.",
+          description:
+            "The way to retrieve a file when a download button does not work: the request "
+            + "inherits the page's cookies and session, and nothing needs to land on disk. "
+            + "Same-origin only, since the page's CORS rules apply.",
+          security: sec,
+          parameters: [tabId],
+          requestBody: json({
+            type: "object",
+            properties: {
+              url: { type: "string" },
+              method: { type: "string", default: "GET" },
+              headers: { type: "object" },
+              body: { type: "string" },
+              credentials: { type: "string", default: "include" },
+              timeoutMs: { type: "integer", default: 60000, maximum: 300000 },
+            },
+            required: ["url"],
+          }),
+          responses: {
+            200: ok("Response.", { type: "object", properties: { ok: { type: "boolean" }, status: { type: "integer" }, bytes: { type: "integer" }, base64: { type: "string" } } }),
+            400: err,
+            404: err,
+            502: err,
+          },
+        },
+      },
+      "/api/files": {
+        post: {
+          summary: "Stage host bytes where the container's Chrome can open them.",
+          security: sec,
+          requestBody: json({
+            type: "object",
+            properties: {
+              name: { type: "string", description: "Filename; non [A-Za-z0-9._-] characters become underscores." },
+              contentBase64: { type: "string" },
+            },
+            required: ["name", "contentBase64"],
+          }),
+          responses: {
+            201: ok("Staged.", { type: "object", properties: { path: { type: "string" }, bytes: { type: "integer" }, sha256: { type: "string" } } }),
+            400: err,
           },
         },
       },
