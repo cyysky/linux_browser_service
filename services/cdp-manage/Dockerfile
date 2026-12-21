@@ -10,6 +10,8 @@
 #
 # Chrome version is a build ARG, so an upgrade is one line + rebuild. Pin it:
 # `latest` would silently change the browser under running automation.
+# This is only the floor: entrypoint.sh checks Google's repo on every start and
+# upgrades within the same major line (see CHROME_AUTO_UPDATE there).
 ARG CHROME_VERSION=158.0.8127.107-1
 
 FROM node:22-bookworm-slim
@@ -53,6 +55,14 @@ COPY --chown=node:node public/ /app/public/
 COPY --chown=node:node entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
+# Chrome's "Save password / address / card / passport?" bubbles sit outside the page, where
+# the agent cannot reach them, and cover the live view. Managed policy turns those offers
+# off in a way the profile cannot undo. Only save/autofill offers: page dialogs and site
+# popups are untouched. Root-owned and read-only, as Chrome requires of policy files.
+COPY chrome-policy.json /etc/opt/chrome/policies/managed/cdp-manage.json
+# Chrome ignores a managed policy file that others can write, so make it read-only.
+RUN chmod 444 /etc/opt/chrome/policies/managed/cdp-manage.json
+
 # npm/yarn are build-time tools; nothing here installs packages at runtime
 # (server.mjs is zero-dependency, Node built-ins only). Dropping them is pure
 # saving and keeps the runtime image from carrying a package manager.
@@ -61,7 +71,11 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack 
            /opt/yarn* /usr/local/share/.cache 2>/dev/null; \
     npm --version >/dev/null 2>&1 && echo "npm still present" || echo "npm removed"
 
-USER node
+# Runs as root so entrypoint.sh can upgrade Chrome with apt on every start. The
+# entrypoint then drops to `node` (setpriv) before it touches the profile, Xvfb,
+# Chrome, x11vnc or server.mjs, so nothing root-owned lands in the profile volume.
+# The apt source is kept (not deleted) because that upgrade needs it.
+USER root
 WORKDIR /app
 
 ENV HOME=/home/node \

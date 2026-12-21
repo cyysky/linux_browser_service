@@ -48,20 +48,85 @@ shutdown() {
 }
 trap shutdown EXIT INT TERM
 
+# The image runs as root so the Chrome upgrade below can use apt. Every process
+# that touches the profile or the framebuffer must still run as `node`, or it
+# would leave root-owned files the next start cannot write. If the container is
+# already running as node (user: override), this is a plain pass-through.
+NODE_UID="$(id -u node 2>/dev/null || echo 1000)"
+NODE_GID="$(id -g node 2>/dev/null || echo 1000)"
+if [ "$(id -u)" = "0" ] && command -v setpriv >/dev/null 2>&1; then
+  run_as_node() { setpriv --reuid="$NODE_UID" --regid="$NODE_GID" --clear-groups "$@"; }
+else
+  run_as_node() { "$@"; }
+fi
+
+# Upgrade Chrome to whatever Google's repo currently offers. The image pins a
+# floor (CHROME_VERSION in the Dockerfile); this moves it forward on every start.
+# Two deliberate limits:
+#   - fail-safe: any failure logs and keeps the installed Chrome, because a
+#     container that will not start is worse than a browser one version behind;
+#   - CHROME_AUTO_UPDATE=0 opts out entirely, for a run that must not have the
+#     browser change under it.
+# Note a major bump changes the Client Hints brand list, which is a fingerprint.
+chrome_update() {
+  if [ "${CHROME_AUTO_UPDATE:-1}" != "1" ]; then
+    log "CHROME_AUTO_UPDATE=${CHROME_AUTO_UPDATE:-0}: keeping the installed Chrome"
+    return
+  fi
+  if [ "$(id -u)" != "0" ]; then
+    log "not root, cannot upgrade Chrome; keeping the installed one"
+    return
+  fi
+  local before candidate after
+  before="$(google-chrome --version 2>/dev/null | awk '{print $3}')"
+  [ -n "$before" ] || { log "cannot read the installed Chrome version; skipping upgrade"; return; }
+  if ! timeout 300 apt-get update -qq 2>&1 | tail -2 >&2; then
+    log "apt-get update failed; keeping Chrome ${before}"
+    return
+  fi
+  candidate="$(apt-cache policy google-chrome-stable 2>/dev/null | awk '/Candidate:/{print $2}')"
+  if [ -z "$candidate" ] || [ "$candidate" = "(none)" ]; then
+    log "no Chrome candidate in the repo; keeping ${before}"
+    return
+  fi
+  if dpkg --compare-versions "$candidate" le "$before"; then
+    log "Chrome ${before} is already the latest"
+    rm -rf /var/lib/apt/lists/*
+    return
+  fi
+  log "upgrading Chrome ${before} -> ${candidate}"
+  if DEBIAN_FRONTEND=noninteractive timeout 600 apt-get install -y --only-upgrade -qq google-chrome-stable >/dev/null 2>&1; then
+    after="$(google-chrome --version 2>/dev/null | awk '{print $3}')"
+    log "Chrome upgraded: ${before} -> ${after}"
+  else
+    log "Chrome upgrade FAILED; continuing with ${before}"
+  fi
+  rm -rf /var/lib/apt/lists/*
+}
+
+chrome_update
+
 # A stale X lock from an unclean exit blocks Xvfb and looks like a hang.
 if [ -e "/tmp/.X${DISPLAY_NUM#:}-lock" ] && ! pgrep -f "Xvfb ${DISPLAY_NUM}" >/dev/null; then
   log "removing stale X lock for ${DISPLAY_NUM}"
   rm -f "/tmp/.X${DISPLAY_NUM#:}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM#:}"
 fi
 
-mkdir -p "$FBDIR"
+run_as_node mkdir -p "$FBDIR"
+
+# Xvfb will not create /tmp/.X11-unix itself unless it runs as root ("euid != 0,
+# directory /tmp/.X11-unix will not be created"), and it refuses to start without
+# it. The tmpfs mount comes up empty, so create it here while still root, with the
+# sticky bit X normally gives it, before Xvfb is dropped to `node`.
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
 
 # -fbdir makes Xvfb mmap its framebuffer to a file. server.mjs reads that file
 # for /api/desktop/screenshot, which is why the image needs no ffmpeg and no
 # xwd: one read plus a zlib PNG encode, no subprocess at all.
 log "starting Xvfb ${DISPLAY_NUM} ${SCREEN} (fbdir=${FBDIR})"
 # shellcheck disable=SC2086
-Xvfb "$DISPLAY_NUM" -screen 0 "$SCREEN" $XVFB_FLAGS -fbdir "$FBDIR" >/dev/null 2>&1 &
+run_as_node Xvfb "$DISPLAY_NUM" -screen 0 "$SCREEN" $XVFB_FLAGS -fbdir "$FBDIR" >/dev/null 2>&1 &
 XVFB_PID=$!
 
 # Wait for the socket rather than sleeping a guessed amount.
@@ -76,6 +141,32 @@ fi
 log "Xvfb ready on ${DISPLAY_NUM}"
 
 mkdir -p "$PROFILE"
+run_as_node mkdir -p "$PROFILE"
+
+# Chrome's Singleton* links name the host that holds the profile. A recreated
+# container has a new hostname, so a lock left by the old one makes Chrome think
+# another computer owns the profile and exit at once. One container owns each
+# profile volume, so any lock found here is stale.
+rm -f "$PROFILE/SingletonLock" "$PROFILE/SingletonCookie" "$PROFILE/SingletonSocket"
+
+# Chrome's own bubbles (Save password / address / card?, Restore pages?) sit over the
+# top-right of the live view, outside the page, where the agent's tools cannot reach
+# them. Turn the password manager and address/card autofill off and mark the last exit
+# clean, so none is offered. The managed policy (chrome-policy.json) enforces the same
+# and also turns off Autofill with AI (its "Save passport / ID / vehicle?" offers).
+# Written as node: a root-owned Preferences file cannot be updated by Chrome next start.
+run_as_node node -e '
+const fs = require("fs"), path = require("path");
+const file = path.join(process.argv[1], "Default", "Preferences");
+let prefs = {};
+try { prefs = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+prefs.credentials_enable_service = false;
+prefs.credentials_enable_autosignin = false;
+prefs.autofill = { ...prefs.autofill, profile_enabled: false, credit_card_enabled: false };
+prefs.profile = { ...prefs.profile, password_manager_enabled: false, exit_type: "Normal", exited_cleanly: true };
+fs.mkdirSync(path.dirname(file), { recursive: true });
+fs.writeFileSync(file, JSON.stringify(prefs));
+' "$PROFILE" || log "could not update Chrome preferences; bubbles may show"
 
 # Stock Chrome runs its own namespace sandbox. Disabling it is both a security
 # loss and a fingerprint tell (some detectors probe for it), so it stays on
@@ -98,7 +189,9 @@ CHROME_FLAGS=(
   # Chrome /tmp rather than a 1 GB shm mount.
   --disable-dev-shm-usage
   --ozone-platform=x11
-  --disable-features=Translate,MediaRouter
+  --disable-features=Translate,MediaRouter,PasswordLeakDetection
+  --hide-crash-restore-bubble
+  --disable-save-password-bubble
   --disable-background-timer-throttling
   --disable-backgrounding-occluded-windows
   --disable-renderer-backgrounding
@@ -109,7 +202,7 @@ CHROME_FLAGS=(
 )
 
 log "starting Chrome on ${DISPLAY_NUM}, CDP 127.0.0.1:${CDP_PORT}"
-DISPLAY="$DISPLAY_NUM" google-chrome "${CHROME_FLAGS[@]}" >/dev/null 2>&1 &
+DISPLAY="$DISPLAY_NUM" run_as_node google-chrome "${CHROME_FLAGS[@]}" >/dev/null 2>&1 &
 CHROME_PID=$!
 
 # Chrome's main process stays alive even when the DevTools listener has not
@@ -135,12 +228,12 @@ log "CDP ready on 127.0.0.1:${CDP_PORT}"
 # -localhost keeps x11vnc on loopback inside the container; the only way in is
 # cdp-manage's /vnc websocket relay, which is token-gated.
 log "starting x11vnc on 127.0.0.1:${VNC_PORT}"
-x11vnc -display "$DISPLAY_NUM" -rfbport "$VNC_PORT" -localhost -nopw \
+run_as_node x11vnc -display "$DISPLAY_NUM" -rfbport "$VNC_PORT" -localhost -nopw \
   -forever -shared -noxdamage -repeat >/dev/null 2>&1 &
 VNC_PID=$!
 
 log "starting cdp-manage on ${MGMT_PORT}"
-node /app/server.mjs &
+run_as_node node /app/server.mjs &
 MGMT_PID=$!
 
 log "up: xvfb=${XVFB_PID} chrome=${CHROME_PID} vnc=${VNC_PID} mgmt=${MGMT_PID}"
