@@ -249,10 +249,42 @@ shell's own command line, so the caller kills itself. Track PIDs, or use Docker.
 The `windows-local` branch adds `services/cdp-manage-win/`: the same control
 plane and agent API, but it drives a regular Google Chrome window on the Windows
 desktop (CDP on `127.0.0.1:9222`, control plane on `127.0.0.1:9300`, own
-profile, Bearer token) with no Docker, WSL, Xvfb or VNC. Requirements:
-`winget install --id Google.Chrome --exact` and
-`winget install --id OpenJS.NodeJS.LTS --exact`. See
-`services/cdp-manage-win/README.md` for start/stop, the Scheduled Task wrapper
-and smoke tests.
+profile, Bearer token) with no Docker, WSL, Xvfb or VNC.
+
+Requirements (Windows 10/11):
+
+```powershell
+winget install --id Google.Chrome --exact
+winget install --id OpenJS.NodeJS.LTS --exact
+```
+
+Start it (zero npm dependencies, no `npm install`):
+
+```powershell
+cd services\cdp-manage-win
+node start-browser.mjs            # Chrome (CDP :9222) + control plane (:9300)
+node start-browser.mjs --status
+node start-browser.mjs --stop
+```
+
+The first run writes a random token to `.state\token.txt`; every control-plane
+call needs `Authorization: Bearer <token>` (`GET /healthz` is the only open
+path, plus the read-only `GET /api/agent` guide). `.profile\` (per browser
+binary: `chrome`, `edge`) and `.state\` are gitignored.
+
+Differences from the Linux stack worth remembering:
+
+- Chrome is the real GUI browser on the interactive desktop; there is no Xvfb.
+  The CDP port stays loopback-only.
+- No x11vnc/noVNC: `GET /api/desktop/screenshot` returns **503**; use
+  `GET /api/tabs/{id}/screenshot?width=&height=` instead. The `/vnc` relay is
+  present but has no server to forward to.
+- `start-cdp.ps1` wraps the launcher for a logon Scheduled Task, so the service
+  survives exec sessions and reboots. Chrome must run in a logged-in user
+  session.
+
+See `services/cdp-manage-win/README.md` for the full API list, environment
+variables, Scheduled Task registration and smoke tests (`node test-api.mjs`,
+`node test-login.mjs`).
 
 Licence: none declared.

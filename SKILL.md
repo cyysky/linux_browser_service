@@ -1,6 +1,6 @@
 ---
 name: linux_browser_service
-description: "Run a GUI Chrome browser service on an x86_64 Linux host and drive it over the Chrome DevTools Protocol (CDP): open URLs, take screenshots, scrape content, run JavaScript, fill forms, click, inspect console and network. A real GUI Chrome on a virtual X display (Xvfb) so it behaves like a desktop browser (navigator.webdriver false, plain Chrome UA, real window, human-viewable over VNC including a touch-first mobile page) and starts at boot with no logged-in user. Deployed as one Docker container with a token-authenticated control plane on :9300, dashboard, SSE, and a 10-tab cap. Do not use for: cloud browser services, raw HTTP without a browser, parsing local HTML/JSON, or non-web tasks."
+description: "Run a GUI Chrome browser service and drive it over the Chrome DevTools Protocol (CDP): open URLs, take screenshots, scrape content, run JavaScript, fill forms, click, inspect console and network. A real GUI Chrome on a virtual X display (Xvfb) so it behaves like a desktop browser (navigator.webdriver false, plain Chrome UA, real window, human-viewable over VNC including a touch-first mobile page) and starts at boot with no logged-in user. Deployed as one Docker container with a token-authenticated control plane on :9300, dashboard, SSE, and a 10-tab cap. A Windows native port (services/cdp-manage-win, windows-local branch) runs the same control plane against a real desktop Google Chrome with no Docker, WSL, Xvfb or VNC. Do not use for: cloud browser services, raw HTTP without a browser, parsing local HTML/JSON, or non-web tasks."
 ---
 
 # Linux browser service (CDP)
@@ -117,6 +117,41 @@ own X server, so CDP answers before anyone logs in.
 `/run/user/1000/.mutter-Xwaylandauth.XXXXXX` with a random suffix per login, so a
 pinned path works today and rots on the next reboot. GUI mode avoids it entirely.
 
+## Windows (native, no Docker)
+
+`services/cdp-manage-win/` is a Windows 10/11 port of the same control plane and
+agent API. It drives a normal **Google Chrome (stable)** window on the
+interactive desktop — no Docker, no WSL, no Xvfb, no x11vnc, no noVNC.
+
+```powershell
+winget install --id Google.Chrome --exact
+winget install --id OpenJS.NodeJS.LTS --exact
+cd services\cdp-manage-win
+node start-browser.mjs          # Chrome CDP 127.0.0.1:9222 + control plane 127.0.0.1:9300
+node start-browser.mjs --status
+node start-browser.mjs --stop
+```
+
+Zero npm dependencies, no `npm install`. The launcher picks the stable Chrome
+(machine-wide or per-user) and only falls back to Edge if Chrome is absent;
+`BROWSER_PATH` overrides. Profile is per browser binary under `.profile\chrome`
+and `.profile\edge`; token goes to `.state\token.txt`. `start-cdp.ps1` is the
+logon Scheduled Task wrapper (Chrome needs a logged-in desktop session).
+
+Windows differences that change how you work:
+
+- `/api/desktop/screenshot` returns **503** (there is no X framebuffer). For
+  visuals use `GET /api/tabs/{id}/screenshot?width=&height=`. For a blocking
+  dialog the routine is unchanged: `GET /api/dialogs` →
+  `POST /api/tabs/{id}/dialog`.
+- No `/vnc` RFB relay (nothing listening at `5901`): `vnc.html`, `mobile.html`
+  and the `/vnc?token=` websocket are inert. The `/pw` CDP relay still works for
+  Playwright `connectOverCDP`.
+- No `docker compose stop` for Chrome: `node start-browser.mjs --stop` runs
+  `taskkill /T /F` on the tracked PIDs in `.state\pids.json`.
+- Read `GET /api/agent` for the API; it is identical to the Linux one except the
+desktop-capture note.
+
 ## Watch or take over the browser
 
 | Path | What it is |
@@ -176,4 +211,9 @@ shell's own command line and the caller kills itself. Track PIDs or use Docker.
 | `services/cdp-manage/public/` | `index.html`, `vnc.html`, `mobile.html`, `stream.html` |
 | `services/cdp-manage/novnc/` | Vendored noVNC core and vendor assets |
 | `services/cdp-manage/test-mobile*.mjs` | Mobile VNC tests (unit and live) |
+| `services/cdp-manage-win/README.md` | Windows port: requirements, start/stop, env vars, Scheduled Task, API differences |
+| `services/cdp-manage-win/start-browser.mjs` | Windows launcher: Chrome (stable first), per-binary profile, token, start/stop/status |
+| `services/cdp-manage-win/server.mjs` | Same control plane; desktop capture 503 on win32 |
+| `services/cdp-manage-win/start-cdp.ps1` | Logon Scheduled Task wrapper |
+| `services/cdp-manage-win/test-api.mjs` / `test-login.mjs` | Windows smoke tests |
 | `scripts/cap-tabs.mjs` | Closes oldest page tabs over CDP (default 10) |
