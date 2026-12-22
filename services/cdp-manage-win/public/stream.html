@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tab stream &middot; Chrome CDP</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #14161a; color: #e6e8eb;
+  }
+  header {
+    display: flex; align-items: center; gap: .6rem; flex-wrap: wrap;
+    padding: .55rem .8rem; background: #1c1f25; border-bottom: 1px solid #2b2f38;
+  }
+  h1 { margin: 0; font-size: .95rem; font-weight: 600; }
+  .pill { padding: .1rem .5rem; border-radius: 999px; font-size: .75rem; background: #262b33; color: #a8b0bd; border: 1px solid #333944; }
+  .pill.ok { background: #12351f; color: #6ee7a0; border-color: #1d5634; }
+  .pill.bad { background: #3a1717; color: #ff9a9a; border-color: #5c2323; }
+  .grow { flex: 1; }
+  button, .btn {
+    font: inherit; font-size: .8rem; padding: .28rem .65rem; cursor: pointer;
+    border-radius: 6px; border: 1px solid #3a4150; background: #262b33; color: #dfe3e9;
+    text-decoration: none; display: inline-block;
+  }
+  button:hover, .btn:hover { background: #303743; }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 2px solid #4c9aff; outline-offset: 1px; }
+  #stage { flex: 1; display: flex; align-items: center; justify-content: center; background: #0e1013; position: relative; min-height: 240px; }
+  /* The box must not depend on a frame having arrived: pinning the aspect ratio
+     keeps the geometry stable so click mapping has a denominator from the start. */
+  #view {
+    display: block; width: 100%; max-height: calc(100vh - 3rem); aspect-ratio: 16 / 10;
+    object-fit: fill; background: #0e1013; cursor: crosshair; position: relative; z-index: 1;
+  }
+  #hint {
+    position: absolute; inset: 0; display: flex; flex-direction: column; gap: .6rem;
+    align-items: center; justify-content: center; text-align: center;
+    color: #98a2b3; padding: 2rem; margin: 0;
+  }
+  /* The overlay must never eat clicks once a frame is on screen. */
+  #hint.hide { display: none; }
+  #hint code { color: #cfd6e2; background: #1c1f25; padding: .12rem .35rem; border-radius: 4px; }
+  .err { color: #ff9a9a; max-width: 44rem; word-break: break-word; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tab stream</h1>
+  <span class="pill" id="status">idle</span>
+  <span class="pill" id="target">-</span>
+  <span class="pill" id="frames">0 frames</span>
+  <span class="grow"></span>
+  <button type="button" id="start" class="primary">Start</button>
+  <button type="button" id="stop">Stop</button>
+  <a class="btn" href="/">Dashboard</a>
+</header>
+
+<div id="stage">
+  <img id="view" alt="Live render of the selected tab" tabindex="0">
+  <p id="hint">Mirror a tab as it renders. Click or type straight into it.</p>
+</div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+
+const params = new URLSearchParams(location.search);
+const TOKEN = params.get("token") || localStorage.getItem("cdpManageToken") || "";
+const TARGET_ID = params.get("target") || "";
+
+// A token in the address bar lands in history, in the referrer of anything the
+// page loads, and on screen in any screenshot of it. Take it out of the URL as
+// soon as it has been read; the tab id is not a secret and stays.
+if (params.has("token")) {
+  const clean = new URL(location.href);
+  clean.searchParams.delete("token");
+  history.replaceState(null, "", clean);
+}
+
+const live = { ws: null, sessionId: null, box: null, nextId: 1, pending: new Map(), frames: 0 };
+
+function setStatus(text, kind) {
+  const el = $("status");
+  el.textContent = text;
+  el.className = "pill" + (kind ? " " + kind : "");
+}
+
+function hint(html) {
+  const el = $("hint");
+  if (!html) { el.classList.add("hide"); return; }
+  el.classList.remove("hide");
+  // Only ever our own static strings reach this, never page or query content.
+  el.replaceChildren();
+  const wrap = document.createElement("div");
+  wrap.className = "err";
+  wrap.textContent = html;
+  el.appendChild(wrap);
+}
+
+function send(method, params, sessionId) {
+  if (!live.ws || live.ws.readyState !== 1) throw new Error("screencast socket is closed");
+  const id = live.nextId++;
+  const msg = { id, method, params: params || {} };
+  if (sessionId || live.sessionId) msg.sessionId = sessionId || live.sessionId;
+  live.ws.send(JSON.stringify(msg));
+  return id;
+}
+
+// Register the waiter BEFORE sending: a fast reply can land between send() and
+// the promise registration, and then nothing ever resolves it.
+function cmd(method, params) {
+  return new Promise((resolve, reject) => {
+    let id;
+    try { id = send(method, params); } catch (err) { reject(err); return; }
+    live.pending.set(id, { resolve, reject });
+    setTimeout(() => {
+      if (live.pending.delete(id)) reject(new Error(method + " timed out"));
+    }, 15000);
+  });
+}
+
+// Authoritative viewport size for mapping image clicks to page coordinates.
+// metadata.deviceWidth/Height describe the window, not the page viewport, so
+// they are the wrong denominator; Page.getLayoutMetrics is the right one.
+async function refreshBox() {
+  try {
+    const m = await cmd("Page.getLayoutMetrics", {});
+    const v = m.cssLayoutViewport || m.layoutViewport;
+    if (v && v.clientWidth && v.clientHeight) live.box = { w: v.clientWidth, h: v.clientHeight };
+  } catch { /* keep the previous box */ }
+}
+
+async function start() {
+  if (live.ws) return;
+  if (!TOKEN) { setStatus("no token", "bad"); hint("No token found. Open the dashboard, click Token, then reload."); return; }
+  if (!TARGET_ID) { setStatus("no target", "bad"); hint("This page needs a ?target=<tab id> parameter. Open it from the Stream button in the dashboard."); return; }
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = proto + "//" + location.host + "/pw?token=" + encodeURIComponent(TOKEN);
+  setStatus("connecting", "");
+  $("start").disabled = true;
+
+  const ws = new WebSocket(url);
+  live.ws = ws;
+
+  ws.onmessage = (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.id && live.pending.has(msg.id)) {
+      const { resolve, reject } = live.pending.get(msg.id);
+      live.pending.delete(msg.id);
+      msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+      return;
+    }
+    if (msg.method === "Page.screencastFrame") {
+      const { data, sessionId, metadata } = msg.params;
+      $("view").src = "data:image/" + (metadata.format || "jpeg") + ";base64," + data;
+      $("hint").classList.add("hide");
+      live.frames += 1;
+      $("frames").textContent = live.frames + " frames";
+      // Ack asynchronously: awaiting it inside onmessage blocks the read loop,
+      // and Chrome stops sending frames until every ack arrives.
+      queueMicrotask(() => {
+        try { send("Page.screencastFrameAck", { sessionId }, msg.sessionId); } catch { /* socket gone */ }
+      });
+    }
+  };
+  ws.onerror = () => setStatus("socket error", "bad");
+  ws.onclose = () => {
+    setStatus("off", "");
+    live.ws = null;
+    live.sessionId = null;
+    $("start").disabled = false;
+    $("stop").disabled = true;
+  };
+
+  try {
+    await new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      setTimeout(() => reject(new Error("screencast socket timed out")), 10000);
+    });
+    // One session per tab, so screencast events carry the right sessionId back.
+    const attached = await cmd("Target.attachToTarget", { targetId: TARGET_ID, flatten: true });
+    live.sessionId = attached.sessionId;
+    $("target").textContent = TARGET_ID.slice(0, 12);
+    await cmd("Page.enable", {});
+    await refreshBox();
+    // Chrome only composites visible tabs and the encoder is fed from the
+    // compositor, so a background tab emits no frames at all (measured 0 frames
+    // in 6s background vs 18 once activated). Watching a tab means fronting it.
+    await cmd("Target.activateTarget", { targetId: TARGET_ID });
+    await cmd("Page.startScreencast", {
+      // everyNthFrame:1 renders and encodes every frame, which starves the
+      // browser process that has to answer input - clicks then sit unanswered
+      // for seconds. Throttling keeps input responsive.
+      format: "jpeg", quality: 55, maxWidth: 1280, maxHeight: 900, everyNthFrame: 3,
+    });
+    setStatus("live", "ok");
+    $("stop").disabled = false;
+  } catch (err) {
+    setStatus("error", "bad");
+    hint(String(err.message || err));
+    try { ws.close(); } catch { /* already closed */ }
+    live.ws = null;
+    $("start").disabled = false;
+  }
+}
+
+async function stop() {
+  if (!live.ws) return;
+  try { await cmd("Page.stopScreencast", {}); } catch { /* socket may already be gone */ }
+  try { live.ws.close(); } catch { /* already closed */ }
+  live.ws = null;
+  live.sessionId = null;
+  $("view").removeAttribute("src");
+  $("hint").classList.remove("hide");
+  setStatus("off", "");
+  $("start").disabled = false;
+  $("stop").disabled = true;
+}
+
+// Map a click in the scaled <img> back to page coordinates. object-fit: fill
+// stretches the frame across the whole element, so the element rect IS the
+// picture rect and a plain 0..1 ratio is correct (contain would letterbox, and
+// naturalWidth is 0 until the first frame decodes).
+$("view").addEventListener("click", async (ev) => {
+  if (!live.ws || !live.box) return;
+  const rect = ev.currentTarget.getBoundingClientRect();
+  const fx = (ev.clientX - rect.left) / rect.width;
+  const fy = (ev.clientY - rect.top) / rect.height;
+  if (fx < 0 || fy < 0 || fx > 1 || fy > 1) return;
+  // Re-read the viewport on every click: the tab may have been resized,
+  // scrolled or zoomed since the last frame.
+  await refreshBox();
+  const x = Math.round(fx * live.box.w);
+  const y = Math.round(fy * live.box.h);
+  try {
+    // Chrome defers synthetic input to a background tab by a fixed 5s per
+    // event, so a click would take 15s. Activating first makes it immediate.
+    await cmd("Target.activateTarget", { targetId: TARGET_ID });
+    // A move first: some pages ignore a press that lands without hover state.
+    await cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await cmd("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
+    await cmd("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
+  } catch (err) {
+    console.error("[stream] input dispatch failed", err);
+    hint("input failed: " + err.message);
+  }
+});
+
+$("view").addEventListener("keydown", async (ev) => {
+  if (!live.ws) return;
+  // IME composition is a text-input concern; on a key-forwarding view the
+  // raw key is what the page should see.
+  if (ev.isComposing) return;
+  ev.preventDefault();
+  try {
+    await cmd("Target.activateTarget", { targetId: TARGET_ID });
+    const base = { key: ev.key, code: ev.code, windowsVirtualKeyCode: ev.keyCode };
+    await cmd("Input.dispatchKeyEvent", { type: "keyDown", ...base });
+    await cmd("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  } catch (err) {
+    console.error("[stream] key dispatch failed", err);
+  }
+});
+
+$("start").addEventListener("click", () => start());
+$("stop").addEventListener("click", () => stop());
+$("stop").disabled = true;
+if (TARGET_ID) start();
+</script>
+</body>
+</html>

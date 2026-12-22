@@ -241,6 +241,18 @@ shell's own command line, so the caller kills itself. Track PIDs, or use Docker.
 | `services/cdp-manage/novnc/` | Vendored noVNC core and vendor assets |
 | `services/cdp-manage/test-mobile*.mjs` | Mobile VNC tests (unit and live) |
 | `services/cdp-manage/README.md` | Control-plane reference |
+| `services/cdp-manage-win/` | Windows-native port (no Docker/WSL/Xvfb/VNC); see its README |
 | `scripts/cap-tabs.mjs` | Closes oldest tabs over CDP (default cap 10) |
+
+## Windows (native, no Docker)
+
+The `windows-local` branch adds `services/cdp-manage-win/`: the same control
+plane and agent API, but it drives a regular Google Chrome window on the Windows
+desktop (CDP on `127.0.0.1:9222`, control plane on `127.0.0.1:9300`, own
+profile, Bearer token) with no Docker, WSL, Xvfb or VNC. Requirements:
+`winget install --id Google.Chrome --exact` and
+`winget install --id OpenJS.NodeJS.LTS --exact`. See
+`services/cdp-manage-win/README.md` for start/stop, the Scheduled Task wrapper
+and smoke tests.
 
 Licence: none declared.

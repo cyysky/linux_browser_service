@@ -1,0 +1,4 @@
+# Local browser profile, token, logs and PID state
+.profile/
+.state/
+*.log

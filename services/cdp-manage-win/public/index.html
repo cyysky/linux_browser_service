@@ -1,0 +1,802 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chrome CDP manage</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --line: #2a2f3a;
+    --text: #e6e9ef;
+    --dim: #98a2b3;
+    --accent: #4c9aff;
+    --ok: #37b26c;
+    --bad: #e05252;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  code, pre, input, textarea, button { font-family: "Cascadia Mono", ui-monospace, Consolas, monospace; }
+  header {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
+    position: sticky; top: 0; z-index: 5;
+  }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  .pill { padding: 2px 9px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--dim); font-size: 12px; }
+  .pill.ok { color: var(--ok); border-color: #1d4a30; }
+  .pill.bad { color: var(--bad); border-color: #55262a; }
+  .spacer { flex: 1; }
+  button, .btn {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 13px;
+    text-decoration: none; display: inline-block; line-height: 1.45;
+  }
+  button:hover, .btn:hover { border-color: var(--accent); }
+  button.danger:hover { border-color: var(--bad); color: var(--bad); }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  input[type="text"], input[type="number"], textarea {
+    background: #0c0e12; color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 8px; font-size: 13px;
+  }
+  input:focus, textarea:focus { outline: 1px solid var(--accent); }
+  .bar {
+    display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap;
+    padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  .bar form { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; margin: 0; }
+  .bar .field { display: flex; flex-direction: column; gap: 3px; }
+  .bar .field.grow { flex: 1; min-width: 260px; }
+  .bar .field input[type="text"] { width: 100%; }
+  .bar .field input[type="number"] { width: 5.5rem; }
+  .hint { color: var(--dim); font-size: 11.5px; }
+
+  /* A tab with an open dialog stops answering CDP, so this is the only place
+     that state is visible. It is an alert region: it interrupts, because the
+     tab behind it is blocked and every other action on it will hang. */
+  .dialog-banner { background: #3a2a12; border-bottom: 1px solid #6b4a1a; padding: 8px 16px; }
+  .dialog-banner[hidden] { display: none; }
+  .dialog-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 4px 0; }
+  .dialog-text { flex: 1; min-width: 220px; font-size: 13px; color: #f2d9a8; }
+  .dialog-text strong { color: #ffd591; }
+  .dialog-actions { display: flex; gap: 6px; align-items: center; }
+  .dialog-actions input { min-width: 12rem; }
+  .dialog-actions button { border-color: #6b4a1a; }
+  main { display: grid; grid-template-columns: minmax(360px, 1fr) minmax(420px, 1.2fr); gap: 16px; padding: 16px; align-items: start; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .panel h2 { margin: 0; padding: 9px 12px; font-size: 13px; font-weight: 600; background: var(--panel-2); border-bottom: 1px solid var(--line); color: var(--dim); }
+
+  ul.tabs { list-style: none; margin: 0; padding: 0; }
+  .tab { display: flex; gap: 10px; align-items: flex-start; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  .tab:last-child { border-bottom: 0; }
+  .tab:hover { background: #1b1f27; }
+  .tab.sel { background: #16233a; box-shadow: inset 3px 0 0 var(--accent); }
+  .tab-main {
+    flex: 1; min-width: 0; display: block; text-align: left; cursor: pointer;
+    background: none; border: 0; border-radius: 4px; padding: 0; color: inherit; font: inherit;
+  }
+  .tab-main:hover { border-color: transparent; }
+  .tab .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tab .url { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tab .id { color: #5c667a; font-size: 11px; }
+  .tab .actions { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+  .tab .actions button, .tab .actions .btn { padding: 3px 7px; font-size: 12px; }
+  .empty { padding: 18px 12px; color: var(--dim); margin: 0; }
+  .detail { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+  .row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; margin: 0; }
+  .row .field { display: flex; flex-direction: column; gap: 3px; }
+  .row .field.grow { flex: 1; min-width: 180px; }
+  .label { color: var(--dim); font-size: 12px; }
+  .check { display: flex; align-items: center; gap: 5px; color: var(--dim); font-size: 12px; padding-bottom: 5px; }
+  pre { margin: 0; padding: 10px; background: #0c0e12; border: 1px solid var(--line); border-radius: 6px; max-height: 320px; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+  img.shot { max-width: 100%; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+  .toast { position: fixed; right: 16px; bottom: 16px; background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 6px; padding: 10px 14px; max-width: 460px; font-size: 13px; }
+  .toast.err { border-left-color: var(--bad); }
+
+  /* Native modal dialogs. display is deliberately not set on <dialog>: an
+     unconditional display overrides the closed state. */
+  dialog {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 18px; max-width: 30rem; width: calc(100% - 2rem);
+  }
+  dialog h1 { font-size: 15px; margin: 0 0 8px; }
+  dialog p { margin: 0 0 12px; color: var(--dim); font-size: 13px; }
+  dialog .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 14px; }
+  dialog .field input { width: 100%; }
+  dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  #desktop-dialog { max-width: min(64rem, calc(100vw - 2rem)); }
+  #desktop-dialog img { display: block; max-width: 100%; height: auto; }
+  /* Keep scroll gestures inside the modal, and on its backdrop, from chaining
+     to the page underneath. ::backdrop defaults to overflow: visible, which is
+     not a scroll container, so overscroll-behavior alone would do nothing. */
+  dialog:modal { overscroll-behavior: contain; }
+  dialog::backdrop { overflow: hidden; overscroll-behavior: contain; background: rgba(0, 0, 0, .6); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Chrome CDP &middot; manage</h1>
+  <span class="pill" id="chrome">connecting</span>
+  <span class="pill" id="tabs-count">-</span>
+  <span class="spacer"></span>
+  <button type="button" id="refresh">Refresh</button>
+  <label class="check"><input type="checkbox" id="auto" checked> auto</label>
+  <button type="button" id="pw-btn">Playwright URL</button>
+  <button type="button" id="desktop-shot">Desktop screenshot</button>
+  <a class="btn" href="/vnc.html" target="_blank" rel="noopener">Desktop (VNC)</a>
+  <a class="btn" href="/mobile.html" target="_blank" rel="noopener">Mobile (VNC)</a>
+  <button type="button" id="token-btn">Token</button>
+</header>
+
+<section class="dialog-banner" id="dialog-banner" aria-label="Tabs blocked by a JavaScript dialog" role="alert" hidden></section>
+
+<section class="bar">
+  <form id="open-form" aria-label="Open a URL in a new tab">
+    <div class="field grow">
+      <label class="label" for="new-url">Open a URL</label>
+      <input type="text" id="new-url" name="url" inputmode="url" enterkeyhint="go"
+             autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
+             placeholder="example.com" aria-describedby="new-url-help">
+      <span class="hint" id="new-url-help">No scheme needed &mdash; https:// is added when you leave it out.</span>
+    </div>
+    <label class="check"><input type="checkbox" id="new-bg" checked> background</label>
+    <button type="submit" id="open">Open tab</button>
+  </form>
+  <form id="prune-form" aria-label="Prune least-recently-used tabs">
+    <div class="field">
+      <label class="label" for="prune-keep">Keep</label>
+      <input type="number" id="prune-keep" name="keep" value="10" min="1" max="200">
+    </div>
+    <button type="submit" id="prune">Prune</button>
+  </form>
+  <button type="button" id="close-all" class="danger" command="show-modal" commandfor="confirm-dialog">Close all</button>
+</section>
+
+<main>
+  <section class="panel" aria-labelledby="tabs-heading">
+    <h2 id="tabs-heading">Loaded tabs</h2>
+    <ul class="tabs" id="tabs"></ul>
+  </section>
+  <section class="panel" aria-labelledby="detail-title">
+    <h2 id="detail-title">Tab detail</h2>
+    <div class="detail" id="detail"><p class="empty">Select a tab to inspect what it loaded.</p></div>
+  </section>
+</main>
+
+<dialog id="token-dialog" aria-labelledby="token-dialog-title">
+  <form method="dialog">
+    <h1 id="token-dialog-title">Access token</h1>
+    <p id="token-dialog-help">The same token the cdp-manage service was started with. It is kept in this browser's localStorage.</p>
+    <div class="field">
+      <label class="label" for="token-input">Token</label>
+      <input type="text" id="token-input" name="token" autocomplete="off" autocorrect="off"
+             autocapitalize="none" spellcheck="false" aria-describedby="token-dialog-help" autofocus>
+    </div>
+    <div class="actions">
+      <button type="submit" value="cancel">Cancel</button>
+      <button type="submit" value="save" class="primary">Save token</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirm-dialog" aria-labelledby="confirm-dialog-title">
+  <form method="dialog">
+    <h1 id="confirm-dialog-title">Close every tab?</h1>
+    <p>The most recently used tab is kept. This cannot be undone.</p>
+    <div class="actions">
+      <button type="submit" value="cancel" autofocus>Keep them</button>
+      <button type="submit" value="close" class="danger">Close all</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="desktop-dialog" aria-labelledby="desktop-dialog-title">
+  <form method="dialog">
+    <h1 id="desktop-dialog-title">Desktop screenshot</h1>
+    <p>The whole X display, browser UI included &mdash; so a JS alert, confirm or
+    prompt is visible here even though a page screenshot cannot capture one.</p>
+    <img id="desktop-img" alt="Screenshot of the whole X display" class="shot">
+    <div class="actions">
+      <button type="submit" value="close" autofocus>Close</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+// A token in the address bar lands in history, in the referrer of anything the
+// page loads, and on screen in any screenshot of it. Accept it here so a link
+// with ?token= works like the other two pages, then take it out of the URL.
+const urlToken = new URLSearchParams(location.search).get("token");
+if (urlToken) {
+  localStorage.setItem("cdpManageToken", urlToken);
+  const clean = new URL(location.href);
+  clean.searchParams.delete("token");
+  history.replaceState(null, "", clean);
+}
+
+const state = { token: urlToken || localStorage.getItem("cdpManageToken") || "", tabs: [], selected: null, detailTab: null, busy: false, polling: false, pollInFlight: null };
+let lastShotUrl = null;
+let lastDesktopUrl = null;
+let detailRefs = null;
+let tabsSignature = null;
+
+function note(text) {
+  const p = document.createElement("p");
+  p.className = "empty";
+  p.textContent = text;
+  return p;
+}
+
+function toast(message, isError) {
+  document.querySelectorAll(".toast").forEach((n) => n.remove());
+  const node = document.createElement("div");
+  node.className = "toast" + (isError ? " err" : "");
+  // role=status is a polite live region; role=alert interrupts for failures.
+  node.setAttribute("role", isError ? "alert" : "status");
+  node.textContent = message;
+  document.body.appendChild(node);
+  setTimeout(() => node.remove(), isError ? 8000 : 3500);
+}
+
+// A bare host is what people actually type, so the scheme is added here rather
+// than rejected. An explicit scheme is always left alone.
+const HAS_SCHEME = /^([a-z][a-z0-9+.-]*):(\/\/)?/i;
+// A bare IP literal or localhost almost never has a certificate, so https://
+// on it would just fail to connect. Named hosts default to https. Octets are
+// range-checked so that a hostname which merely looks numeric is not mistaken
+// for an address.
+const OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const PLAIN_HTTP = new RegExp(
+  "^(?:localhost|" + OCTET + "(?:\\." + OCTET + "){3}|\\[[0-9a-f:.]+\\])(?::\\d+)?(?:[/?#]|$)", "i");
+
+function normalizeUrl(raw) {
+  const value = String(raw ?? "").trim();
+  if (!value) return "";
+  if (value.startsWith("//")) return "https:" + value;
+  const scheme = HAS_SCHEME.exec(value);
+  if (scheme) {
+    // "localhost:3000" matches the scheme grammar but is host:port, not a
+    // scheme: a real scheme is followed by "//" or by something non-numeric.
+    const rest = value.slice(scheme[0].length - (scheme[2] ? 2 : 0));
+    if (scheme[2] || !/^\d+($|[/?#])/.test(rest)) return value;
+  }
+  if (PLAIN_HTTP.test(value)) return "http://" + value;
+  return "https://" + value;
+}
+
+async function api(path, options = {}) {
+  let res;
+  try {
+    res = await fetch(path, {
+      method: options.method || "GET",
+      headers: Object.assign({ authorization: "Bearer " + state.token }, options.body ? { "content-type": "application/json" } : {}),
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      // A dead socket would otherwise hang the panel until the browser gives up.
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch (err) {
+    throw new Error("request failed: " + err.message, { cause: err });
+  }
+  if (res.status === 401) {
+    if (state.token) {
+      state.token = "";
+      localStorage.removeItem("cdpManageToken");
+      $("chrome").textContent = "token rejected";
+      $("chrome").className = "pill bad";
+    }
+    throw new Error("token required: click Token");
+  }
+  if (options.raw) {
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+  return data;
+}
+
+async function blobUrl(path) {
+  const res = await api(path, { raw: true });
+  return URL.createObjectURL(await res.blob());
+}
+
+async function loadHealth() {
+  try {
+    const h = await api("/api/health");
+    $("chrome").textContent = h.chrome.browser + " @ " + h.chrome.endpoint.replace("http://", "");
+    $("chrome").className = "pill ok";
+  } catch (err) {
+    $("chrome").textContent = "unreachable: " + err.message;
+    $("chrome").className = "pill bad";
+  }
+}
+
+function shortId(id) { return id.length > 12 ? id.slice(0, 12) : id; }
+
+async function loadTabs() {
+  const data = await api("/api/tabs");
+  state.tabs = data.tabs;
+  $("tabs-count").textContent = data.tabs.length + " / " + data.max + " tabs";
+  $("prune-keep").value = data.max;
+  if (state.selected && !state.tabs.some((t) => t.id === state.selected)) state.selected = null;
+  renderTabs();
+  renderDetail();
+}
+
+function renderTabs() {
+  const root = $("tabs");
+  // Rebuilding the list every poll would throw away focus and hover state, so
+  // only touch the DOM when something a row shows has actually changed.
+  const signature = state.tabs
+    .map((t) => [t.id, t.title, t.url, t.lastUsed].join("\u0001"))
+    .join("\u0002") + "\u0003" + state.selected;
+  if (signature === tabsSignature) return;
+  tabsSignature = signature;
+
+  if (!state.tabs.length) {
+    root.replaceChildren(note("No page targets."));
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const tab of state.tabs) {
+    const row = document.createElement("li");
+    row.className = "tab" + (tab.id === state.selected ? " sel" : "");
+
+    const main = document.createElement("button");
+    main.type = "button";
+    main.className = "tab-main";
+    if (tab.id === state.selected) main.setAttribute("aria-current", "true");
+    const name = tab.title || tab.url || "(untitled)";
+    main.setAttribute("aria-label", "Inspect " + name);
+    main.onclick = () => { state.selected = tab.id; renderTabs(); renderDetail(); };
+
+    const title = document.createElement("div");
+    title.className = "title";
+    title.textContent = tab.title || "(untitled)";
+    const url = document.createElement("div");
+    url.className = "url";
+    url.textContent = tab.url || "about:blank";
+    const id = document.createElement("div");
+    id.className = "id";
+    id.textContent = shortId(tab.id) + (tab.lastUsed ? "  used " + new Date(tab.lastUsed).toLocaleTimeString() : "");
+    main.append(title, url, id);
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    // Stream is navigation, so it is a link: it opens the per-tab screencast
+    // view, which reads the token from this origin's localStorage.
+    const stream = document.createElement("a");
+    stream.className = "btn";
+    stream.href = "/stream.html?target=" + encodeURIComponent(tab.id);
+    stream.target = "_blank";
+    stream.rel = "noopener";
+    stream.textContent = "Stream";
+    stream.setAttribute("aria-label", "Stream " + name);
+    actions.appendChild(stream);
+
+    for (const [label, fn, danger] of [
+      ["Capture", (e) => run(() => captureShot(tab))],
+      ["focus", (e) => run(async () => {
+        await api("/api/tabs/" + tab.id + "/activate", { method: "POST" });
+        toast("focused " + shortId(tab.id));
+      })],
+      ["reload", (e) => run(async () => {
+        await api("/api/tabs/" + tab.id + "/reload", { method: "POST", body: {} });
+        toast("reloaded " + shortId(tab.id));
+      })],
+      ["close", (e) => run(async () => {
+        await api("/api/tabs/" + tab.id, { method: "DELETE" });
+        await loadTabs();
+      }), true],
+    ]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.setAttribute("aria-label", label + " " + name);
+      if (danger) button.className = "danger";
+      button.onclick = fn;
+      actions.appendChild(button);
+    }
+
+    row.append(main, actions);
+    frag.appendChild(row);
+  }
+  root.replaceChildren(frag);
+}
+
+function renderDetail() {
+  const root = $("detail");
+  const tab = state.tabs.find((t) => t.id === state.selected);
+  $("detail-title").textContent = tab ? "Tab " + shortId(tab.id) : "Tab detail";
+  if (!tab) {
+    state.detailTab = null;
+    detailRefs = null;
+    root.replaceChildren(note("Select a tab to inspect what it loaded."));
+    return;
+  }
+  // Same tab, same panel: refresh the URL line only, so a poll cannot wipe out
+  // a screenshot that is still on screen or text the user is typing.
+  if (state.detailTab === tab.id && detailRefs) {
+    detailRefs.info.textContent = tab.url || "about:blank";
+    return;
+  }
+  state.detailTab = tab.id;
+  if (lastShotUrl) {
+    URL.revokeObjectURL(lastShotUrl);
+    lastShotUrl = null;
+  }
+
+  const info = document.createElement("div");
+  info.className = "row";
+  const infoLabel = document.createElement("span");
+  infoLabel.className = "label";
+  infoLabel.textContent = tab.url || "about:blank";
+  info.appendChild(infoLabel);
+
+  const nav = document.createElement("form");
+  nav.className = "row";
+  nav.setAttribute("aria-label", "Navigate this tab");
+  const navField = document.createElement("div");
+  navField.className = "field grow";
+  const navLabel = document.createElement("label");
+  navLabel.className = "label";
+  navLabel.htmlFor = "detail-nav";
+  navLabel.textContent = "Navigate to";
+  const navInput = document.createElement("input");
+  navInput.type = "text";
+  navInput.id = "detail-nav";
+  navInput.name = "url";
+  navInput.inputMode = "url";
+  navInput.enterKeyHint = "go";
+  navInput.autocomplete = "off";
+  navInput.setAttribute("autocorrect", "off");
+  navInput.setAttribute("autocapitalize", "none");
+  navInput.spellcheck = false;
+  navInput.placeholder = "example.com";
+  navInput.value = tab.url || "";
+  navField.append(navLabel, navInput);
+  const go = document.createElement("button");
+  go.type = "submit";
+  go.textContent = "Go";
+  nav.append(navField, go);
+  // Native form submit, so Enter is handled by the browser and IME composition
+  // (Chinese input) is not cut off mid-word the way a keydown listener does.
+  nav.onsubmit = (e) => {
+    e.preventDefault();
+    run(async () => {
+      await api("/api/tabs/" + tab.id + "/navigate", { method: "POST", body: { url: normalizeUrl(navInput.value) || "about:blank" } });
+      await loadTabs();
+    });
+  };
+
+  const shotRow = document.createElement("div");
+  shotRow.className = "row";
+  const shot = document.createElement("button");
+  shot.type = "button";
+  shot.textContent = "Capture";
+  const fullField = document.createElement("label");
+  fullField.className = "check";
+  const full = document.createElement("input");
+  full.type = "checkbox";
+  full.id = "shot-full";
+  fullField.append(full, document.createTextNode("full page"));
+  const widthField = document.createElement("div");
+  widthField.className = "field";
+  const widthLabel = document.createElement("label");
+  widthLabel.className = "label";
+  widthLabel.htmlFor = "shot-width";
+  widthLabel.textContent = "Width";
+  const width = document.createElement("input");
+  width.type = "number";
+  width.id = "shot-width";
+  width.value = 1280;
+  widthField.append(widthLabel, width);
+  const heightField = document.createElement("div");
+  heightField.className = "field";
+  const heightLabel = document.createElement("label");
+  heightLabel.className = "label";
+  heightLabel.htmlFor = "shot-height";
+  heightLabel.textContent = "Height";
+  const height = document.createElement("input");
+  height.type = "number";
+  height.id = "shot-height";
+  height.value = 800;
+  heightField.append(heightLabel, height);
+  shotRow.append(shot, fullField, widthField, heightField);
+
+  const image = document.createElement("img");
+  image.className = "shot";
+  image.alt = "Screenshot of the selected tab";
+  image.style.display = "none";
+
+  const textRow = document.createElement("div");
+  textRow.className = "row";
+  const text = document.createElement("button");
+  text.type = "button";
+  text.textContent = "Show text";
+  const limitField = document.createElement("div");
+  limitField.className = "field";
+  const limitLabel = document.createElement("label");
+  limitLabel.className = "label";
+  limitLabel.htmlFor = "text-limit";
+  limitLabel.textContent = "Limit";
+  const limit = document.createElement("input");
+  limit.type = "number";
+  limit.id = "text-limit";
+  limit.value = 20000;
+  limitField.append(limitLabel, limit);
+  textRow.append(text, limitField);
+
+  const output = document.createElement("pre");
+  output.style.display = "none";
+
+  const evalRow = document.createElement("form");
+  evalRow.className = "row";
+  evalRow.setAttribute("aria-label", "Evaluate an expression in this tab");
+  const evalField = document.createElement("div");
+  evalField.className = "field grow";
+  const evalLabel = document.createElement("label");
+  evalLabel.className = "label";
+  evalLabel.htmlFor = "eval-expression";
+  evalLabel.textContent = "Expression";
+  const expression = document.createElement("input");
+  expression.type = "text";
+  expression.id = "eval-expression";
+  expression.name = "expression";
+  expression.placeholder = "document.title";
+  expression.autocomplete = "off";
+  expression.spellcheck = false;
+  evalField.append(evalLabel, expression);
+  const evaluate = document.createElement("button");
+  evaluate.type = "submit";
+  evaluate.textContent = "Eval";
+  evalRow.append(evalField, evaluate);
+
+  const evalOut = document.createElement("pre");
+  evalOut.style.display = "none";
+
+  root.replaceChildren(info, nav, shotRow, image, textRow, output, evalRow, evalOut);
+  detailRefs = { info: infoLabel, image, width, height, full };
+
+  shot.onclick = () => run(() => captureShot(tab));
+  text.onclick = () => run(async () => {
+    const data = await api("/api/tabs/" + tab.id + "/text?limit=" + limit.value);
+    output.textContent = (data.title ? "# " + data.title + "\n" : "") + data.text + (data.truncated ? "\n\n[truncated]" : "");
+    output.style.display = "block";
+  });
+  evalRow.onsubmit = (e) => {
+    e.preventDefault();
+    run(async () => {
+      const data = await api("/api/tabs/" + tab.id + "/eval", { method: "POST", body: { expression: expression.value } });
+      evalOut.textContent = JSON.stringify(data.result, null, 2);
+      evalOut.style.display = "block";
+    });
+  };
+}
+
+// Shared by the row button and the detail panel button so both use the same
+// width/height/full-page settings and land in the same image slot.
+async function captureShot(tab) {
+  state.selected = tab.id;
+  renderTabs();
+  renderDetail();
+  const refs = detailRefs;
+  if (!refs) throw new Error("tab is no longer loaded");
+  const query = "?full=" + (refs.full.checked ? "1" : "0") + "&width=" + refs.width.value + "&height=" + refs.height.value;
+  if (lastShotUrl) URL.revokeObjectURL(lastShotUrl);
+  lastShotUrl = await blobUrl("/api/tabs/" + tab.id + "/screenshot" + query);
+  refs.image.src = lastShotUrl;
+  refs.image.style.display = "block";
+}
+
+// A tab blocked by a JS dialog stops answering CDP entirely: its page screenshot
+// hangs and Runtime.evaluate never returns. The dialog banner is how that state
+// becomes visible instead of looking like a broken service.
+const dialogs = new Map();
+
+async function loadDialogs() {
+  try {
+    const data = await api("/api/dialogs");
+    dialogs.clear();
+    for (const d of data.dialogs) dialogs.set(d.targetId, d);
+  } catch { /* keep the last known set */ }
+  renderDialogs();
+}
+
+function renderDialogs() {
+  const banner = $("dialog-banner");
+  if (!dialogs.size) {
+    banner.hidden = true;
+    banner.replaceChildren();
+    return;
+  }
+  const rows = [];
+  for (const [targetId, dialog] of dialogs) {
+    const tab = state.tabs.find((t) => t.id === targetId);
+    const row = document.createElement("div");
+    row.className = "dialog-row";
+
+    const text = document.createElement("div");
+    text.className = "dialog-text";
+    const label = document.createElement("strong");
+    label.textContent = dialog.type + " on " + shortId(targetId);
+    const msg = document.createElement("span");
+    msg.textContent = " \u201c" + dialog.message + "\u201d"
+      + (tab?.title ? "  \u00b7  " + tab.title : "");
+    text.append(label, msg);
+
+    const actions = document.createElement("div");
+    actions.className = "dialog-actions";
+    const input = document.createElement("input");
+    input.type = "text";
+    if (dialog.type === "prompt") {
+      input.value = dialog.defaultPrompt ?? "";
+      input.setAttribute("aria-label", "Text to enter in the prompt");
+      input.autocomplete = "off";
+    }
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.textContent = dialog.type === "alert" ? "OK" : "Accept";
+    ok.onclick = () => run(() => answerDialog(targetId, true, input.value));
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    cancel.onclick = () => run(() => answerDialog(targetId, false));
+    actions.append(input, ok, cancel);
+    if (dialog.type !== "prompt") input.hidden = true;
+    if (dialog.type === "alert") cancel.hidden = true;
+
+    row.append(text, actions);
+    rows.push(row);
+  }
+  banner.replaceChildren(...rows);
+  banner.hidden = false;
+}
+
+async function answerDialog(targetId, accept, promptText) {
+  const body = { accept };
+  if (promptText !== undefined) body.promptText = promptText;
+  await api("/api/tabs/" + targetId + "/dialog", { method: "POST", body });
+  toast("dialog " + (accept ? "accepted" : "dismissed"));
+  await Promise.all([loadDialogs(), loadTabs()]);
+}
+
+// User-initiated work. The busy gate exists only to stop a double-click running
+// the same action twice, so it must never be held by the background poll: a
+// click that lands while a poll is in flight would otherwise be dropped with no
+// feedback at all. poll() therefore does not take the gate, and run() waits for
+// an in-flight poll instead of giving up.
+async function run(fn) {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    await state.pollInFlight;
+    await fn();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    state.busy = false;
+  }
+}
+
+// The auto-refresh has its own guard and stays quiet on failure, so a poll that
+// fails never shows an error toast every five seconds.
+async function poll() {
+  if (state.polling || state.busy) return;
+  state.polling = true;
+  const done = Promise.all([loadTabs(), loadDialogs()])
+    .catch(() => { /* keep the last good state on screen */ });
+  state.pollInFlight = done;
+  try {
+    await done;
+  } finally {
+    state.polling = false;
+    state.pollInFlight = null;
+  }
+}
+
+$("refresh").onclick = () => run(() => Promise.all([loadHealth(), loadTabs()]));
+$("pw-btn").onclick = () => {
+  const endpoint = "ws://" + location.host + "/pw?token=" + encodeURIComponent(state.token);
+  navigator.clipboard?.writeText(endpoint).then(
+    () => toast("Playwright endpoint copied"),
+    () => prompt("Playwright endpoint:", endpoint),
+  ) ?? prompt("Playwright endpoint:", endpoint);
+};
+
+// Native modal: Esc and the mobile back gesture close it, the browser restores
+// focus to this button, and no focus trap or inert toggling is needed.
+$("token-btn").onclick = () => {
+  $("token-input").value = state.token;
+  $("token-dialog").showModal();
+};
+$("token-dialog").addEventListener("close", () => {
+  // Esc sets no value and browsers differ on whether they clear the old one,
+  // so read it first and then reset: '' means dismissed without choosing.
+  const choice = $("token-dialog").returnValue;
+  $("token-dialog").returnValue = "";
+  if (choice !== "save") return;
+  state.token = $("token-input").value.trim();
+  localStorage.setItem("cdpManageToken", state.token);
+  connectEvents();
+  run(() => Promise.all([loadHealth(), loadTabs()]));
+});
+
+$("open-form").onsubmit = (e) => {
+  e.preventDefault();
+  run(async () => {
+    const url = normalizeUrl($("new-url").value);
+    const data = await api("/api/tabs", { method: "POST", body: { url: url || "about:blank", background: $("new-bg").checked } });
+    if (data.evicted.length) toast("evicted " + data.evicted.length + " least-recently-used tab(s)");
+    state.selected = data.tab.id;
+    $("new-url").value = "";
+    await loadTabs();
+  });
+};
+
+$("prune-form").onsubmit = (e) => {
+  e.preventDefault();
+  run(async () => {
+    const data = await api("/api/tabs/prune", { method: "POST", body: { keep: Number($("prune-keep").value) } });
+    toast(data.evicted.length ? "pruned " + data.evicted.length + " tab(s)" : "nothing to prune");
+    await loadTabs();
+  });
+};
+
+$("confirm-dialog").addEventListener("close", () => {
+  const choice = $("confirm-dialog").returnValue;
+  $("confirm-dialog").returnValue = "";
+  if (choice !== "close") return;
+  run(async () => {
+    const data = await api("/api/tabs/close-all", { method: "POST", body: {} });
+    toast("closed " + data.closed.length + " tab(s)");
+    await loadTabs();
+  });
+});
+
+let events = null;
+
+function connectEvents() {
+  if (events) {
+    events.close();
+    events = null;
+  }
+  if (!state.token) return;
+  try {
+    events = new EventSource("/api/events?token=" + encodeURIComponent(state.token));
+    for (const name of ["targetCreated", "targetDestroyed", "targetInfoChanged", "attachedToTarget", "detachedFromTarget", "disconnected"]) {
+      events.addEventListener(name, () => poll());
+    }
+  } catch (err) {
+    events = null;
+  }
+}
+
+setInterval(() => { if ($("auto").checked) poll(); }, 5000);
+poll();
+loadHealth();
+connectEvents();
+
+$("desktop-shot").onclick = () => run(async () => {
+  if (lastDesktopUrl) URL.revokeObjectURL(lastDesktopUrl);
+  lastDesktopUrl = await blobUrl("/api/desktop/screenshot");
+  $("desktop-img").src = lastDesktopUrl;
+  $("desktop-dialog").showModal();
+});
+</script>
+</body>
+</html>
