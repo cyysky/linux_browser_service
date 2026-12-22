@@ -1,7 +1,7 @@
 // Windows port of linux_browser_service's cdp-manage stack.
 //
 // Linux original:  Xvfb :95 -> Chrome -> x11vnc -> node server.mjs (control plane)
-// This port:      Edge/Chrome (GUI, own profile) -> node server.mjs (control plane)
+// This port:      Chrome (GUI, own profile; Edge fallback) -> node server.mjs (control plane)
 //
 // No Docker, no WSL, no Xvfb, no VNC. A real GUI browser still runs on the
 // Windows desktop; its CDP port stays bound to 127.0.0.1 and the control plane
@@ -93,7 +93,7 @@ function killPid(pid) {
 async function startBrowser() {
   if (await cdpUp()) { log(`browser CDP already up on :${CDP_PORT}`); return readPids().browser ?? null; }
   const exe = findBrowser();
-  if (!exe) throw new Error("No Edge/Chrome found. Set BROWSER_PATH to a Chromium browser executable.");
+  if (!exe) throw new Error("No Chrome or Edge found. Set BROWSER_PATH to a Chromium browser executable.");
   // One profile per browser binary: Chrome's and Edge's local state are not
   // interchangeable, and switching fallback must not corrupt either profile.
   const profileDir = join(PROFILE_ROOT, exe.toLowerCase().includes("chrome") ? "chrome" : "edge");

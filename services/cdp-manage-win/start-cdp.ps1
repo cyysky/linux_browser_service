@@ -1,5 +1,6 @@
-# Start the Windows CDP browser service (Edge/Chrome + token-authenticated control plane).
-# Idempotent: checks ports before starting. Called from start-all.ps1 and safe to run by hand.
+# Start the Windows CDP browser service: Google Chrome (stable; Edge only as fallback)
+# + the token-authenticated control plane. Idempotent: checks ports before starting.
+# Called from start-all.ps1 / a logon Scheduled Task and safe to run by hand.
 $ErrorActionPreference = 'SilentlyContinue'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
