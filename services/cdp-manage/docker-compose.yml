@@ -37,6 +37,13 @@ services:
     # so unconfine seccomp and keep the sandbox, rather than lose stealth.
     security_opt:
       - seccomp=unconfined
+    # Hardware WebGL (CDP_GUI_HW_GPU=1). Without /dev/dri, Chrome cannot open a
+    # render node and silently keeps software GL. Harmless when the flag is off:
+    # nothing in the image opens /dev/dri unless entrypoint.sh asks for gl-egl.
+    # The render/card nodes are group-owned, and entrypoint.sh hands setpriv
+    # exactly those GIDs when the flag is on (see NODE_GROUPS there).
+    devices:
+      - /dev/dri
     # Xvfb writes its framebuffer here for /api/desktop/screenshot, and Chrome
     # uses it instead of /dev/shm (--disable-dev-shm-usage).
     tmpfs:
@@ -55,6 +62,11 @@ services:
       MGMT_VNC_TARGET: "127.0.0.1:5901"
       MGMT_FBFILE: "/tmp/xvfb/Xvfb_screen0"
       MGMT_MAX_TABS: "${MGMT_MAX_TABS:-10}"
+      # 1 = pass --use-gl=angle --use-angle=gl-egl so Chrome reaches the real GPU
+      # instead of Xvfb's llvmpipe, giving WebGL2 for 3D pages. Default 0 keeps the
+      # existing software behaviour byte-for-byte. Turning it on needs /dev/dri
+      # (compose above) and the libEGL layer (Dockerfile); both are inert at 0.
+      CDP_GUI_HW_GPU: "${CDP_GUI_HW_GPU:-0}"
       # Loaded from .env, which is chmod 600 and never committed.
       MGMT_TOKEN: ${MGMT_TOKEN:?set MGMT_TOKEN in .env}
     # The browser plus an X server is the memory-hungry part. Reservation is

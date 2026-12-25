@@ -22,6 +22,16 @@ ARG DEBIAN_FRONTEND=noninteractive
 # One layer, and no ffmpeg: Xvfb's -fbdir writes the framebuffer as an XWD
 # file that server.mjs reads directly and encodes to PNG with Node's zlib.
 # ffmpeg measured +441 MB for that one endpoint; xwd was another subprocess.
+# EGL/Vulkan userspace for hardware WebGL (CDP_GUI_HW_GPU=1). Without these the
+# image has libgbm but NO system libEGL, so Chrome can only ever reach
+# llvmpipe/SwiftShader - which is why 9222 reported webgl:false. ~90 MB.
+# Installed unconditionally so the flag needs no rebuild to take effect;
+# presence of the libraries changes nothing unless the flag is set.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri mesa-vulkan-drivers \
+ && rm -rf /var/lib/apt/lists/*
+
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl gnupg xvfb x11vnc fonts-liberation fonts-noto-cjk \

@@ -54,8 +54,31 @@ trap shutdown EXIT INT TERM
 # already running as node (user: override), this is a plain pass-through.
 NODE_UID="$(id -u node 2>/dev/null || echo 1000)"
 NODE_GID="$(id -g node 2>/dev/null || echo 1000)"
+
+# Hardware WebGL (CDP_GUI_HW_GPU=1) needs /dev/dri, whose render/card nodes are
+# group-owned (render / video), not world-readable. run_as_node below uses
+# --clear-groups, which drops every supplementary group, so Chrome would get
+# EACCES on those nodes and silently fall back to software GL. When the flag is
+# on, hand setpriv exactly those device groups instead. The GIDs are read off the
+# nodes rather than hardcoded: they differ per host (990 / 44 on this one).
+HW_GPU="${CDP_GUI_HW_GPU:-0}"
+NODE_GROUPS=""
+if [ "$HW_GPU" = "1" ]; then
+  NODE_GROUPS="$(stat -c '%g' /dev/dri/renderD* /dev/dri/card* 2>/dev/null | sort -un | tr '\n' ',' | sed 's/,$//')"
+  if [ -n "$NODE_GROUPS" ]; then
+    log "HW_GPU=1: device groups ${NODE_GROUPS} (read from /dev/dri)"
+  else
+    log "HW_GPU=1 but /dev/dri is not present; Chrome will fall back to software GL"
+  fi
+fi
+
 if [ "$(id -u)" = "0" ] && command -v setpriv >/dev/null 2>&1; then
-  run_as_node() { setpriv --reuid="$NODE_UID" --regid="$NODE_GID" --clear-groups "$@"; }
+  if [ -n "$NODE_GROUPS" ]; then
+    # --groups and --clear-groups are mutually exclusive in setpriv.
+    run_as_node() { setpriv --reuid="$NODE_UID" --regid="$NODE_GID" --groups="$NODE_GROUPS" "$@"; }
+  else
+    run_as_node() { setpriv --reuid="$NODE_UID" --regid="$NODE_GID" --clear-groups "$@"; }
+  fi
 else
   run_as_node() { "$@"; }
 fi
@@ -177,6 +200,21 @@ if [ "${CDP_GUI_NO_SANDBOX:-0}" = "1" ]; then
   log "sandbox disabled by CDP_GUI_NO_SANDBOX=1"
 fi
 
+# Hardware WebGL backend, opt-in. Xvfb's GLX is llvmpipe-only, so the default
+# flags can never reach the GPU. ANGLE's gl-egl backend does not use GLX: it
+# talks EGL/DRM directly, so it reaches the real GPU even headed on Xvfb.
+# Measured in-container (2026-12-25), headed on Xvfb, Intel HD Graphics 530:
+#   default flags        -> llvmpipe, webgl:false
+#   gl-egl               -> "ANGLE (Intel, Mesa Intel(R) HD Graphics 530 (SKL GT2))",
+#                           webgl2:true
+# Needs the libegl1/libegl-mesa0 layer in the Dockerfile and /dev/dri from
+# compose; without either, Chrome quietly keeps software GL and nothing breaks.
+GPU_FLAGS=()
+if [ "$HW_GPU" = "1" ]; then
+  GPU_FLAGS+=(--use-gl=angle --use-angle=gl-egl --ignore-gpu-blocklist)
+  log "HW_GPU=1: requesting ANGLE gl-egl hardware backend"
+fi
+
 CHROME_FLAGS=(
   "--remote-debugging-port=${CDP_PORT}"
   "--remote-debugging-address=127.0.0.1"
@@ -189,6 +227,7 @@ CHROME_FLAGS=(
   # Chrome /tmp rather than a 1 GB shm mount.
   --disable-dev-shm-usage
   --ozone-platform=x11
+  "${GPU_FLAGS[@]}"
   --disable-features=Translate,MediaRouter,PasswordLeakDetection
   --hide-crash-restore-bubble
   --disable-save-password-bubble
