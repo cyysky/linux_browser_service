@@ -23,8 +23,12 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        # Bump this one line and rebuild to upgrade Chrome.
-        CHROME_VERSION: ${CHROME_VERSION:-158.0.8127.107-1}
+        # Optional exact Chrome version. Leave unset to install whatever Google's
+        # repo currently offers, which is what production runs anyway because
+        # entrypoint.sh upgrades Chrome on every start. Pinning here previously
+        # bought no stability and eventually made every rebuild fail once Google
+        # retired the pinned version. Set it to pin one exactly.
+        CHROME_VERSION: ${CHROME_VERSION:-}
     image: cdp-manage:${CDP_MANAGE_TAG:-local}
     container_name: cdp-manage
     restart: unless-stopped

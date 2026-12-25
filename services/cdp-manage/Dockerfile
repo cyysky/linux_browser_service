@@ -8,11 +8,15 @@
 #   is just as detectable. Sites that read Client Hints challenge those builds
 #   where stock Chrome passes.
 #
-# Chrome version is a build ARG, so an upgrade is one line + rebuild. Pin it:
-# `latest` would silently change the browser under running automation.
-# This is only the floor: entrypoint.sh checks Google's repo on every start and
-# upgrades within the same major line (see CHROME_AUTO_UPDATE there).
-ARG CHROME_VERSION=158.0.8127.107-1
+# Chrome version is an optional build ARG.
+#   - unset (the default) installs whatever Google's repo currently offers. This
+#     is what production actually runs: entrypoint.sh upgrades Chrome on every
+#     start (CHROME_AUTO_UPDATE), so a build-time pin bought no stability at all
+#     and only broke rebuilds once Google retired the pinned version - which is
+#     exactly what happened to 158.0.8127.107-1.
+#   - set it to pin an exact version. The build then fails loudly if that version
+#     is gone from the repo, rather than silently installing something else.
+ARG CHROME_VERSION=
 
 FROM node:22-bookworm-slim
 
@@ -40,8 +44,11 @@ RUN apt-get update \
  && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" \
       > /etc/apt/sources.list.d/google-chrome.list \
  && apt-get update \
- && apt-get install -y --no-install-recommends \
-      "google-chrome-stable=${CHROME_VERSION}" \
+ && if [ -n "${CHROME_VERSION}" ]; then \
+      apt-get install -y --no-install-recommends "google-chrome-stable=${CHROME_VERSION}"; \
+    else \
+      apt-get install -y --no-install-recommends google-chrome-stable; \
+    fi \
  && rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/google-chrome.list
 
 # Run as a non-root user. The base image already ships `node` at uid/gid 1000,

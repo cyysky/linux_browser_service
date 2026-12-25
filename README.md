@@ -26,13 +26,42 @@ docker compose up -d --build
 `.env` holds the live token. Without it Compose refuses to start
 (`MGMT_TOKEN: ${MGMT_TOKEN:?set MGMT_TOKEN in .env}`).
 
-Chrome is pinned by build arg. Bump one line and rebuild to upgrade:
+Chrome is installed from Google's repo at whatever version is current. `entrypoint.sh`
+upgrades it on every start anyway (`CHROME_AUTO_UPDATE`), so a build-time pin bought
+no stability and only made rebuilds fail once Google retired the pinned version.
+Set `CHROME_VERSION` to pin an exact version; the build then fails loudly if that
+version is gone, rather than silently installing something else.
 
 ```yaml
 build:
   args:
-    CHROME_VERSION: ${CHROME_VERSION:-158.0.8127.107-1}
+    CHROME_VERSION: ${CHROME_VERSION:-}   # empty = latest from Google's repo
 ```
+
+## Hardware WebGL
+
+Xvfb's GLX is llvmpipe-only, so the default flags can never reach the GPU and
+WebGL is unavailable. ANGLE's `gl-egl` backend bypasses GLX and talks EGL/DRM
+directly, so it reaches the real GPU **headed on Xvfb** — the VNC live view and
+`/api/desktop/screenshot` both keep working.
+
+```bash
+CDP_GUI_HW_GPU=1 docker compose up -d      # opt in
+```
+
+| `CDP_GUI_HW_GPU` | renderer | `webgl2` |
+|---|---|---|
+| `0` (default) | llvmpipe (software) | `false` |
+| `1` | `ANGLE (Intel, Mesa Intel(R) HD Graphics 530 (SKL GT2))` | `true` |
+
+Measured in-container, headed on Xvfb. Requirements: `/dev/dri` (in
+`docker-compose.yml`) and the `libegl1` / `libegl-mesa0` / `libgles2` /
+`libgl1-mesa-dri` / `mesa-vulkan-drivers` layer (in the `Dockerfile`) — both are
+inert while the flag is off, so flipping it needs no rebuild. The flag also
+switches `entrypoint.sh` from `setpriv --clear-groups` to handing Chrome the
+render/video GIDs read off `/dev/dri`; without that, Chrome cannot open a render
+node and falls back to software GL **silently**. If either is missing, Chrome
+quietly keeps software GL and nothing else breaks.
 
 ## Verify
 
@@ -221,6 +250,9 @@ shell's own command line, so the caller kills itself. Track PIDs, or use Docker.
 - **`tmpfs: /tmp:size=512m`** — Xvfb writes its framebuffer here for
   `/api/desktop/screenshot`, and Chrome uses it instead of `/dev/shm`
   (`--disable-dev-shm-usage`).
+- **`devices: /dev/dri`** — the GPU render/card nodes, for hardware WebGL. Inert
+  unless `CDP_GUI_HW_GPU=1`; nothing opens `/dev/dri` otherwise. See
+  [Hardware WebGL](#hardware-webgl).
 - **`cdp-profile` named volume** — the Chrome profile. An unclean stop is the usual
   cause of a wedged profile, and a volume is easy to reset.
 - **`mem_reservation: 512m` / `mem_limit: 2g`** — the browser plus an X server is
@@ -233,7 +265,7 @@ shell's own command line, so the caller kills itself. Track PIDs, or use Docker.
 | Path | What it is |
 |---|---|
 | `services/cdp-manage/docker-compose.yml` | The stack: build, host network, volumes, limits |
-| `services/cdp-manage/Dockerfile` | node:22-bookworm-slim + pinned Google Chrome |
+| `services/cdp-manage/Dockerfile` | node:22-bookworm-slim + Google Chrome + EGL/Vulkan userspace |
 | `services/cdp-manage/entrypoint.sh` | Xvfb → Chrome → x11vnc → cdp-manage |
 | `services/cdp-manage/server.mjs` | Control plane, dashboard, SSE, tab cap |
 | `services/cdp-manage/agent-api.mjs` | `/api/agent` guide and `/api/tools` schemas |

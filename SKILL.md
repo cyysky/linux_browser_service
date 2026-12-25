@@ -17,10 +17,10 @@ One Docker container, `network_mode: host`, `restart: unless-stopped`:
 Xvfb :95  →  Chrome (CDP 127.0.0.1:9222)  →  x11vnc 127.0.0.1:5901  →  node :9300
 ```
 
-Chrome is **stock Google Chrome**, pinned by build arg. Not Chrome for Testing:
-CFT ships a permanent `"only for automated testing"` banner and a distinct brand
-order in `navigator.userAgentData`, and plenty of production sites treat that as a
-bot signal.
+Chrome is **stock Google Chrome**, installed from Google's repo at whatever version is
+current. Not Chrome for Testing: CFT ships a permanent `"only for automated
+testing"` banner and a distinct brand order in `navigator.userAgentData`, and plenty
+of production sites treat that as a bot signal.
 
 - real window and real compositor path, so layout, fonts, media match a desktop
 - `navigator.webdriver === false`, UA is plain `Chrome/<ver>`, not `HeadlessChrome`
@@ -37,7 +37,36 @@ printf 'MGMT_TOKEN=%s\n' "$(openssl rand -hex 16)" > .env   # chmod 600, never c
 docker compose up -d --build
 ```
 
-Bump `CHROME_VERSION` in `docker-compose.yml` and rebuild to upgrade Chrome.
+Chrome comes from Google's repo at whatever version is current; `entrypoint.sh`
+upgrades it on every start (`CHROME_AUTO_UPDATE`), so a build-time pin bought no
+stability and only made rebuilds fail once Google retired the pinned version. Set
+`CHROME_VERSION` to pin an exact version — the build then fails loudly if that
+version is gone instead of silently installing something else.
+
+## Hardware WebGL
+
+Xvfb's GLX is llvmpipe-only, so the default flags can never reach the GPU and
+`webgl` is `false`. ANGLE's `gl-egl` backend bypasses GLX and talks EGL/DRM
+directly, so it reaches the real GPU **headed on Xvfb** — VNC live view and
+`/api/desktop/screenshot` both keep working, no headless switch needed.
+
+```bash
+CDP_GUI_HW_GPU=1 docker compose up -d      # opt in; default 0 = software
+```
+
+| `CDP_GUI_HW_GPU` | renderer | `webgl2` |
+|---|---|---|
+| `0` (default) | llvmpipe (software) | `false` |
+| `1` | `ANGLE (Intel, Mesa Intel(R) HD Graphics 530 (SKL GT2))` | `true` |
+
+Needs `/dev/dri` (compose) plus the `libegl1` / `libegl-mesa0` / `libgles2` /
+`libgl1-mesa-dri` / `mesa-vulkan-drivers` layer (Dockerfile); both are inert at
+`0`, so flipping the flag needs no rebuild. The flag also switches
+`entrypoint.sh` from `setpriv --clear-groups` to handing Chrome the render/video
+GIDs read off `/dev/dri` — without that, Chrome cannot open a render node and
+falls back to software GL **silently**. Verify with `SystemInfo.getInfo` on the
+browser-level CDP target: a page-level `getContext('webgl2')` alone will not show
+you the GPU-process renderer.
 
 ## Verify
 
