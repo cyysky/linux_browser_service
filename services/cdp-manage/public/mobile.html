@@ -578,13 +578,13 @@ stage.addEventListener("touchstart", (e) => {
     // A second finger arriving quickly means a two-finger gesture, not a tap.
     touch = null;
   }
+  // Only the fields the gesture actually reads now: the midpoint it started
+  // from, when it started, and whether it has moved. lastX/lastY/acc existed
+  // for the deleted two-finger pointer/wheel branch.
   const a = e.touches[0], b = e.touches[1];
   twoFinger = {
     startX: (a.clientX + b.clientX) / 2,
     startY: (a.clientY + b.clientY) / 2,
-    lastX: (a.clientX + b.clientX) / 2,
-    lastY: (a.clientY + b.clientY) / 2,
-    acc: 0,
     moved: false,
     startTime: Date.now(),
     startDist: distance(a, b),
@@ -594,8 +594,11 @@ stage.addEventListener("touchstart", (e) => {
     startZoom: zoom,
     startMidX: twoFinger.startX,
     startMidY: twoFinger.startY,
-    // null until the first movement decides whether this is a pinch or a drag.
-    mode: null,
+    // The stage's scroll offsets at gesture start. Zoom and pan now run
+    // together and are resolved against these anchors, so a single gesture can
+    // scale and move at the same time without either one drifting.
+    startScrollX: $("stage").scrollLeft,
+    startScrollY: $("stage").scrollTop,
   };
 }, { passive: false, capture: true });
 
@@ -614,50 +617,57 @@ stage.addEventListener("touchmove", (e) => {
     // two-finger drag never marks itself as moved and ends with a stray
     // right click when the fingers lift.
     twoFinger.moved = true;
-    // Pinch and two-finger drag cannot both apply. Decide by which signal
-    // dominates: a change in finger SPREAD is a pinch, a change in the
-    // midpoint is a drag. Whichever moves more wins, and the other is
-    // suppressed for the rest of the gesture.
+
+    // Zoom and pan apply together, and the content under the fingers stays
+    // under the fingers.
+    //
+    // The old code picked a winner per gesture: whichever of spread change or
+    // midpoint travel was larger locked the gesture into "pinch" or "drag" for
+    // its whole life. A two-finger drag never zoomed and a pinch never moved
+    // the view, so framing something needed two separate gestures.
+    //
+    // Both are now continuous, resolved against the values captured at gesture
+    // start so neither signal accumulates error from the other:
+    //
+    //   content under midpoint at start = startScroll + (startMid - stageOrigin)
+    //   after zoom that content sits at content * ratio
+    //   so scroll = content * ratio - (mid - stageOrigin)
+    //
+    // With ratio === 1 that reduces to startScroll - (mid - startMid), i.e. the
+    // content follows the fingers. Pinching on a detail therefore keeps that
+    // detail under the fingers instead of pushing it off-screen, which is what
+    // makes a combined zoom-and-pan usable.
+    //
+    // A pinch is a view operation, so it must not move the remote pointer.
     const a = e.touches[0], b = e.touches[1];
     const midX = (a.clientX + b.clientX) / 2, midY = (a.clientY + b.clientY) / 2;
-    const spreadDelta = Math.abs(d - pinch.startDist);
-    const midDelta = Math.hypot(midX - pinch.startMidX, midY - pinch.startMidY);
-    if (pinch.mode === null && (spreadDelta > MOVE_THRESHOLD || midDelta > MOVE_THRESHOLD)) {
-      pinch.mode = spreadDelta > midDelta ? "pinch" : "drag";
-    }
-    if (pinch.mode === "pinch" && pinch.startDist > 0) {
-      const next = Math.max(0.5, Math.min(4, pinch.startZoom * (d / pinch.startDist)));
-      // A pinch is a view operation, so it must not move the remote pointer.
-      if (Math.abs(next - zoom) > 0.01) { zoom = next; applyZoom(); }
-      return;
-    }
-    // Fall through to the two-finger drag below.
-  }
 
-  if (twoFinger && e.touches.length >= 2) {
-    const a = e.touches[0], b = e.touches[1];
-    const cx = (a.clientX + b.clientX) / 2;
-    const cy = (a.clientY + b.clientY) / 2;
-    const dy = cy - twoFinger.lastY;
-    twoFinger.lastX = cx;
-    twoFinger.lastY = cy;
-    if (Math.hypot(cx - twoFinger.startX, cy - twoFinger.startY) > MOVE_THRESHOLD) {
-      twoFinger.moved = true;
+    if (pinch.startDist > 0) {
+      const next = Math.max(0.5, Math.min(4, pinch.startZoom * (d / pinch.startDist)));
+      if (Math.abs(next - zoom) > 0.01) { zoom = next; applyZoom(); }
     }
-    if (scrollMode) {
-      // Two-finger vertical travel becomes wheel notches.
-      twoFinger.acc += dy;
-      const notches = Math.trunc(twoFinger.acc / WHEEL_STEP);
-      if (notches) {
-        twoFinger.acc -= notches * WHEEL_STEP;
-        wheel(touchPoint({ clientX: cx, clientY: cy }), notches);
-      }
-    } else {
-      // Two-finger drag moves the pointer without pressing a button.
-      movePointer(touchPoint({ clientX: cx, clientY: cy }));
-    }
+
+    // Read the ratio from the zoom that was actually applied, not from the raw
+    // finger distance, so a clamped zoom cannot desynchronise the scroll.
+    const stage = $("stage");
+    const rect = stage.getBoundingClientRect();
+    const ratio = pinch.startZoom > 0 ? zoom / pinch.startZoom : 1;
+    stage.scrollLeft = (pinch.startScrollX + (pinch.startMidX - rect.left)) * ratio
+                       - (midX - rect.left);
+    stage.scrollTop = (pinch.startScrollY + (pinch.startMidY - rect.top)) * ratio
+                      - (midY - rect.top);
+    updateCursor();
     return;
   }
+
+  // There is deliberately no second two-finger branch below this point.
+  //
+  // touchstart always creates twoFinger and pinch together and endTouch clears
+  // them together, so whenever twoFinger is live with two fingers down pinch
+  // is live too and has already returned above. The branch that used to sit
+  // here sent pointer movement or wheel notches to the remote desktop, which
+  // would contradict the rule that a two-finger gesture is always a view
+  // operation. Single-finger scrollMode still sends wheel notches.
 
   if (!touch || e.touches.length !== 1) return;
   const t = e.touches[0];
