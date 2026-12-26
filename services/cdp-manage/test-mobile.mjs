@@ -292,7 +292,12 @@ try {
   const twoFingerButtons = new Set(pointers.map((p) => p.buttons));
   check("two-finger drag sends no button", [...twoFingerButtons].every((b) => b === 0),
     `masks=${JSON.stringify([...twoFingerButtons])}`);
-  check("two-finger drag moves the pointer", pointers.length > 0, `events=${pointers.length}`);
+  // Two-finger is a VIEW gesture since e95c403: it zooms and pans the page's
+  // own viewport and must NOT touch the remote pointer at all. The old
+  // assertion here ("moves the pointer") was written when a two-finger drag
+  // forwarded pointer moves; it now fails by design, not by regression.
+  check("two-finger drag does NOT move the remote pointer (it is a view gesture)",
+    pointers.length === 0, `events=${pointers.length}`);
 
   // --- 5. double tap then drag --------------------------------------------
   clear();
