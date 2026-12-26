@@ -151,9 +151,16 @@
      exactly that - the first version of this page focused it and nothing
      appeared. So: keep it in the layout (display:none also blocks iOS), give
      it real size and a transparent background instead of opacity, and keep
-     font-size at 16px or iOS zooms the page on focus. */
+     font-size at 16px or iOS zooms the page on focus.
+
+     It is pinned to the BOTTOM OF THE VISUAL VIEWPORT (via --ime-bottom,
+     updated by syncImeAnchor) instead of the bottom of #stage: when the
+     keyboard is up, #stage's bottom edge sits BEHIND the keyboard, and the
+     browser slides the whole visual viewport down to reveal a focused input
+     there - the page jumps on the first keystroke. Anchoring the input just
+     above the keyboard leaves nothing for the browser to scroll to. */
   #ime {
-    position: absolute; left: 0; bottom: 0; width: 100%; height: 32px;
+    position: fixed; left: 0; bottom: var(--ime-bottom, 0px); width: 100%; height: 32px;
     background: transparent; color: transparent; caret-color: transparent;
     border: 0; padding: 0; margin: 0; outline: none;
     font-size: 16px; /* <16px makes iOS Safari zoom the page on focus */
@@ -469,6 +476,28 @@ function syncKeyboardInset() {
   // Only write when it changes: with no keyboard up this never touches style at
   // all, so the no-keyboard layout is byte-identical to before.
   if (spacer.offsetHeight !== inset) spacer.style.height = inset + "px";
+  syncImeAnchor();
+}
+
+// Keep #ime pinned just above the keyboard (bottom edge of the visual
+// viewport). With the keyboard down this is 0 and the input sits at the very
+// bottom of the page, exactly where it was before. When the keyboard is up,
+// the browser's own reveal-scroll has nothing to chase because the input is
+// already in the visible strip - that is what stopped the page from jumping
+// on the first keystroke.
+function syncImeAnchor() {
+  const ime = $("ime");
+  if (!ime) return;
+  const vv = window.visualViewport;
+  let bottom = 0;
+  if (vv && Math.abs((vv.scale || 1) - 1) < 0.01) {
+    // Keyboard height in layout coordinates = layout bottom - visual bottom.
+    const layoutH = window.innerHeight || 0;
+    const visBottom = vv.offsetTop + vv.height;
+    bottom = Math.max(0, Math.round(layoutH - visBottom));
+  }
+  const cur = getComputedStyle(ime).bottom;
+  if (cur !== bottom + "px") ime.style.setProperty("--ime-bottom", bottom + "px");
 }
 
 // ---------------------------------------------------------------------------
