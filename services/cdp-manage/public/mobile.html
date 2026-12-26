@@ -601,7 +601,9 @@ stage.addEventListener("touchstart", (e) => {
 
 stage.addEventListener("touchmove", (e) => {
   if (!rfb || !connected) return;
-  if (e.target.closest(".panel")) return;
+  // Same guard as touchstart/touchend: a finger that drifts while pressing a
+  // toolbar button must still let the browser deliver that button's click.
+  if (e.target.closest("button") || e.target.closest(".panel")) return;
   e.preventDefault();
   e.stopPropagation();
 
@@ -705,7 +707,12 @@ stage.addEventListener("touchmove", (e) => {
 
 function endTouch(e) {
   if (!rfb || !connected) return;
-  if (e.target.closest(".panel")) return;
+  // Buttons need the same guard touchstart has. Without it the
+  // preventDefault() below suppresses the browser's compatibility `click`,
+  // so tapping the floating ⌨ (which lives inside #stage) never reached
+  // toggleKeyboard() and no soft keyboard ever appeared on a real phone.
+  // This is invisible to a test that calls element.click() directly.
+  if (e.target.closest("button") || e.target.closest(".panel")) return;
   e.preventDefault();
   e.stopPropagation();
 
@@ -790,8 +797,37 @@ function applyZoom() {
   const canvas = screen.querySelector("canvas");
   const w = canvas?.width || stage.clientWidth;
   const h = canvas?.height || stage.clientHeight;
+
+  // Zoom works WITH noVNC's own scaling rather than against it.
+  //
+  // With scaleViewport on, _updateScale() calls autoscale() with #screen's
+  // client box and divides by the framebuffer size, so sizing #screen to
+  // framebuffer x zoom makes noVNC derive exactly this zoom and keep it. Its
+  // ResizeObserver then re-runs autoscale and gets the same answer.
+  //
+  // The earlier version set display.scale itself. That loses: resizing #screen
+  // triggers noVNC's ResizeObserver, and _handleResize -> _updateScale() resets
+  // the scale to 1.0 in its own requestAnimationFrame, which always runs after
+  // ours. A trace of one pinch showed _rescale 1.5 immediately undone by
+  // _rescale 1 at every step, so the picture never moved on the phone.
   screen.style.width = Math.round(w * zoom) + "px";
   screen.style.height = Math.round(h * zoom) + "px";
+  // min-width/min-height:100% would stretch #screen past the framebuffer on a
+  // large desktop viewport, and autoscale would then zoom past 1:1 at zoom=1.
+  screen.style.minWidth = "0";
+  screen.style.minHeight = "0";
+  // #stage is the scroll container. If #screen could scroll itself, a
+  // scrollbar would shrink its client box, autoscale would read that back and
+  // shrink the canvas, the scrollbar would vanish, and the two would oscillate.
+  screen.style.overflow = "hidden";
+
+  if (canvas) {
+    // noVNC centres the canvas with margin:auto inside a flex #screen; once
+    // the canvas is larger than the stage that centring pushes its top-left
+    // corner off-screen and it can no longer be scrolled to.
+    canvas.style.margin = "0";
+    canvas.style.flex = "0 0 auto";
+  }
   updateCursor();
 }
 
@@ -835,11 +871,9 @@ async function connect() {
       wsProtocols: ["binary"],
       shared: true,
       viewOnly: false,
-      // clipViewport without scaleViewport is what makes zoom possible: the
-      // canvas renders at 1:1 and the screen element scrolls, and Display.absX
-      // /absY add the scroll offset so pointer coordinates stay correct.
-      clipViewport: true,
-      scaleViewport: false,
+      // clipViewport / scaleViewport are NOT read here - see below.
+      clipViewport: false,
+      scaleViewport: true,
       resizeSession: false,
       showDotCursor: false,     // this page draws its own larger cursor
       background: "#0b0d10",
@@ -848,10 +882,23 @@ async function connect() {
     // The soft keyboard must not be stolen by the canvas.
     rfb.focusOnClick = false;
 
+    // This noVNC build reads only credentials / shared / repeaterID /
+    // wsProtocols / showDotCursor from the constructor options. clipViewport
+    // and scaleViewport are plain properties, so passing them above did
+    // nothing and the client silently ran on the defaults (both false).
+    // They must be assigned here or _updateScale() keeps hard-resetting the
+    // scale to 1.0 on every resize of #screen.
+    rfb.clipViewport = false;
+    rfb.scaleViewport = true;
+
     rfb.addEventListener("connect", () => {
       connected = true;
       setStatus("connected", "ok");
       showOverlay(null);
+      // The framebuffer size only exists now; without this the first
+      // autoscale() fits #screen's pre-connect box and the picture opens
+      // shrunk instead of at 1:1.
+      applyZoom();
       $("connect").disabled = true;
       $("connect").textContent = "Connected";
       $("cursor").hidden = false;

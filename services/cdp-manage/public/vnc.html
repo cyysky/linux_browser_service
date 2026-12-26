@@ -45,6 +45,32 @@
   #hint.hide { display: none; }
   #hint code { color: #cfd6e2; background: #1c1f25; padding: .12rem .35rem; border-radius: 4px; }
   .err { color: #ff9a9a; max-width: 44rem; word-break: break-word; }
+
+  /* ---- soft keyboard ------------------------------------------------- */
+  /* The soft keyboard must be reachable by the browser but invisible.
+     Android Chrome will not raise the keyboard for an input it considers
+     unfocusable, and a 1x1px opacity:0 input with pointer-events:none is
+     exactly that - mobile.html shipped that first version and nothing
+     appeared. So: keep it in the layout (display:none also blocks iOS), give
+     it real size and a transparent background instead of opacity, and keep
+     font-size at 16px or iOS zooms the page on focus.
+     This is the same element mobile.html uses; only the host page differs. */
+  #ime {
+    position: absolute; left: 0; bottom: 0; width: 100%; height: 32px;
+    background: transparent; color: transparent; caret-color: transparent;
+    border: 0; padding: 0; margin: 0; outline: none;
+    font-size: 16px; /* <16px makes iOS Safari zoom the page on focus */
+    pointer-events: none;
+    z-index: 1;
+  }
+  #kbd {
+    position: absolute; right: 12px; bottom: 12px; z-index: 15;
+    width: 52px; height: 52px; border-radius: 50%; font-size: 20px;
+    background: #2b5fd9; border-color: #3b6fe8; color: #fff;
+    box-shadow: 0 6px 18px rgb(0 0 0 / .45);
+    padding: 0; line-height: 1;
+  }
+  #kbd[aria-pressed="true"] { background: #1d3a6b; }
 </style>
 </head>
 <body>
@@ -61,11 +87,20 @@
 
 <div id="stage">
   <div id="screen"></div>
+  <button id="kbd" aria-pressed="false" title="Show keyboard" aria-label="Show keyboard">⌨</button>
   <div id="hint">
     <div>Live view of the X display behind Chrome (<code>:95</code>).</div>
     <div>Click <strong>Connect</strong> to attach. Keyboard and mouse are forwarded.</div>
+    <div>On a phone, tap <strong>⌨</strong> for the soft keyboard, including Chinese input.</div>
   </div>
 </div>
+
+<!-- Hidden input that the phone's soft keyboard types into. Identical to
+     mobile.html's #ime: noVNC core only calls canvas.focus(), and a canvas is
+     not a text field, so Android Chrome never raises a keyboard for it. -->
+<input id="ime" type="text" autocomplete="off" autocapitalize="off"
+       autocorrect="off" spellcheck="false" enterkeyhint="enter"
+       aria-label="Keyboard input for the remote browser">
 
 <script type="module">
 const $ = (id) => document.getElementById(id);
@@ -86,6 +121,22 @@ if (new URLSearchParams(location.search).has("token")) {
 
 let rfb = null;
 let RFB = null;
+let KeyTable = null;
+let keysyms = null;
+
+// ---------------------------------------------------------------------------
+// Soft keyboard.
+//
+// noVNC core only ever calls canvas.focus() (rfb.js _focusCanvas), and a canvas
+// is not a text field, so Android Chrome never raises a keyboard for it. The
+// fix is the one noVNC's own UI uses and mobile.html already ships here: a
+// hidden input that receives the soft keyboard's text, diffed against a
+// sentinel value because Android keyboards report keyCodes inconsistently.
+// This is that same code, not a new scheme.
+// ---------------------------------------------------------------------------
+const IME_SENTINEL = "__________";
+let imeLast = IME_SENTINEL;
+let imeOpen = false;
 
 function setStatus(text, kind) {
   const el = $("status");
@@ -115,7 +166,14 @@ async function connect() {
     hint("Loading noVNC client&hellip;");
 
     if (!RFB) {
-      RFB = (await import("/novnc/core/rfb.js")).default;
+      const [rfbMod, keyMod, symMod] = await Promise.all([
+        import("/novnc/core/rfb.js"),
+        import("/novnc/core/input/keysym.js"),
+        import("/novnc/core/input/keysymdef.js"),
+      ]);
+      RFB = rfbMod.default;
+      KeyTable = keyMod.default;
+      keysyms = symMod.default;
     }
     const info = await meta();
     $("target").textContent = info.vncTarget;
@@ -140,11 +198,15 @@ async function connect() {
       hint(null);
       $("disconnect").disabled = false;
       $("connect").disabled = true;
+      $("kbd").disabled = false;
     });
     rfb.addEventListener("disconnect", (e) => {
       setStatus(e.detail && e.detail.clean ? "disconnected" : "disconnected", "bad");
       $("connect").disabled = false;
       $("disconnect").disabled = true;
+      // A keyboard left open across a disconnect would type into nothing.
+      toggleKeyboard(false);
+      $("kbd").disabled = true;
       rfb = null;
     });
     rfb.addEventListener("credentialsrequired", () => {
@@ -166,6 +228,118 @@ async function connect() {
 function disconnect() {
   if (rfb) rfb.disconnect();
 }
+
+// ---------------------------------------------------------------------------
+// Soft keyboard plumbing. Ported as-is from mobile.html, which is covered by
+// test-mobile.mjs against a fake RFB server (typed characters and backspace
+// both arrive as keysyms). Do not "simplify" this: the sentinel is what makes
+// a backspace detectable, and the string diff is what makes Android's
+// inconsistent keyCodes irrelevant.
+// ---------------------------------------------------------------------------
+function imeReset() {
+  const el = $("ime");
+  el.value = IME_SENTINEL;
+  imeLast = IME_SENTINEL;
+}
+
+function toggleKeyboard(force) {
+  const el = $("ime");
+  const want = force === undefined ? !imeOpen : force;
+  if (want) {
+    imeReset();
+    // focus() must run inside the user gesture or the browser refuses to raise
+    // the keyboard; callers invoke this from a click handler.
+    el.focus({ preventScroll: true });
+    try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* not supported */ }
+    // Android Chrome only shows the soft keyboard for an input it thinks is
+    // visible and tappable. The explicit API is the reliable path where it
+    // exists; it is absent over plain http on a LAN address, because the
+    // VirtualKeyboard API is secure-context only, so plain focus() has to
+    // carry it there. That is why #ime is styled the way it is.
+    try { navigator.virtualKeyboard?.show?.(); } catch { /* unsupported */ }
+    imeOpen = true;
+  } else {
+    try { navigator.virtualKeyboard?.hide?.(); } catch { /* unsupported */ }
+    el.blur();
+    imeOpen = false;
+  }
+  $("kbd").setAttribute("aria-pressed", String(imeOpen));
+}
+
+function sendKeysym(keysym, code) {
+  if (!rfb) return;
+  rfb.sendKey(keysym, code, true);
+  rfb.sendKey(keysym, code, false);
+}
+
+function onImeInput(e) {
+  if (!rfb || !keysyms) return;
+  const el = e.target;
+  const now = el.value;
+
+  let newLen;
+  try { newLen = Math.max(el.selectionStart ?? now.length, now.length); }
+  catch { newLen = now.length; }
+  const oldLen = imeLast.length;
+
+  let typed = newLen - oldLen;
+  let backspaces = typed < 0 ? -typed : 0;
+
+  // A correction in the middle changes characters without changing length.
+  for (let i = 0; i < Math.min(oldLen, newLen); i++) {
+    if (now.charAt(i) !== imeLast.charAt(i)) {
+      typed = newLen - i;
+      backspaces = oldLen - i;
+      break;
+    }
+  }
+
+  for (let i = 0; i < backspaces; i++) sendKeysym(KeyTable.XK_BackSpace, "Backspace");
+  for (let i = newLen - typed; i < newLen; i++) {
+    const code = now.charCodeAt(i);
+    if (code === 10 || code === 13) continue;   // newline handled by Enter key
+    const keysym = keysyms.lookup(code);
+    if (keysym) sendKeysym(keysym, "");
+  }
+
+  // Keep the sentinel from growing without bound, and never let it empty out:
+  // an empty field gives a backspace nothing to delete.
+  if (newLen > IME_SENTINEL.length * 3 || newLen < 1) imeReset();
+  else imeLast = now;
+}
+
+// While the soft keyboard is up, a tap on the canvas must not move focus to
+// the canvas: rfb.js _focusCanvas would blur #ime and the keyboard would drop
+// the moment the user clicks into a remote text field. Tapping the canvas
+// still forwards the click; only the focus steal is suppressed. Desktop is
+// unaffected because focusOnClick goes back to true when the keyboard closes.
+$("ime").addEventListener("focus", () => { if (rfb) rfb.focusOnClick = false; });
+$("ime").addEventListener("blur", () => {
+  imeOpen = false;
+  $("kbd").setAttribute("aria-pressed", "false");
+  if (rfb) rfb.focusOnClick = true;
+});
+$("kbd").addEventListener("click", () => toggleKeyboard());
+$("ime").addEventListener("input", onImeInput);
+
+// Keys typed on a hardware keyboard go straight through.
+$("ime").addEventListener("keydown", (e) => {
+  if (!rfb || !KeyTable) return;
+  const map = {
+    Enter: [KeyTable.XK_Return, "Enter"],
+    Tab: [KeyTable.XK_Tab, "Tab"],
+    Escape: [KeyTable.XK_Escape, "Escape"],
+    ArrowLeft: [KeyTable.XK_Left, "ArrowLeft"],
+    ArrowUp: [KeyTable.XK_Up, "ArrowUp"],
+    ArrowRight: [KeyTable.XK_Right, "ArrowRight"],
+    ArrowDown: [KeyTable.XK_Down, "ArrowDown"],
+  };
+  const hit = map[e.key];
+  if (hit) {
+    e.preventDefault();
+    sendKeysym(hit[0], hit[1]);
+  }
+});
 
 $("connect").onclick = connect;
 $("disconnect").onclick = disconnect;

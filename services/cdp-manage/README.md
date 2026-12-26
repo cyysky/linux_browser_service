@@ -53,6 +53,8 @@ be exhausted by a runaway script.
 |---|---|
 | `server.mjs` | the service (Node >= 22 built-ins only, no npm install) |
 | `public/index.html` | dashboard served at `/` |
+| `public/vnc.html` | desktop VNC view, with a soft-keyboard button for phones |
+| `public/mobile.html` | phone VNC view: touch gestures, pan, pinch zoom, soft keyboard |
 | `cdp-manage.service` | systemd unit template, runs as `server` |
 | `chrome-gui.service` | systemd unit for the browser itself (Xvfb + Chrome + VNC) |
 | `chrome-gui-xvfb.sh` | launcher that unit runs; owns the whole browser stack |
@@ -235,6 +237,54 @@ a websocket handshake upstream, while x11vnc speaks raw RFB over plain TCP, so
 binary frames. It echoes the `binary` subprotocol - browsers abort the
 connection if a requested subprotocol is not accepted, which looks like an
 instant disconnect with no error.
+
+### Phones: soft keyboard and pinch zoom
+
+`/mobile.html` is the phone view; `/vnc.html` also carries a keyboard button so
+a phone that opens it is not stuck without input. Use `/mobile.html` on a phone.
+
+**Keyboard.** Tap the floating ⌨ button (bottom right). The page focuses a
+hidden `#ime` input, which is what makes Android and iOS raise their own soft
+keyboard - a canvas cannot do that, so noVNC's own `_focusCanvas` never opens
+one. Text typed on the phone is sent to the remote as RFB key events, Chinese
+included: each character goes out as a Unicode keysym (`0x01000000 | codepoint`),
+which x11vnc accepts because `-add_keysyms` is on by default. Enter, Tab,
+Escape, Backspace and the arrow keys are forwarded from `keydown` directly.
+Tap ⌨ again to dismiss.
+
+The hidden input must keep a real size, `opacity: 1`, a transparent background
+and `font-size: 16px`: Android refuses to focus a 1x1 or `opacity: 0` input,
+and iOS zooms the page for anything under 16px. Typed text is read by diffing
+the input's value against a sentinel, because Android keyboards report
+inconsistent `keyCode`s for the same character.
+
+`navigator.virtualKeyboard.show()` is called as well, but it is a
+secure-context-only API. Over plain HTTP on a LAN address - which is how this
+service is normally reached - it does not exist, so the focus alone has to do
+the work.
+
+**Pinch zoom.** Two fingers spread or pinch to zoom between 0.5x and 4x, then
+pan with the Pan mode (or two fingers). `2x` zooms to 2x and Home resets.
+
+Zoom is applied through noVNC's own scaling, not against it. `scaleViewport` is
+turned on and `applyZoom()` sizes `#screen` to `framebuffer x zoom`, so
+noVNC's `autoscale()` derives the same factor from that box and its
+ResizeObserver keeps it. Setting `display.scale` directly does not work:
+resizing `#screen` makes noVNC reset the scale to 1.0 in its own
+`requestAnimationFrame`, which always runs after ours, so the picture stays
+frozen at 1:1 no matter how far the fingers spread.
+
+Note that `clipViewport` and `scaleViewport` are properties on this noVNC
+build, not constructor options - it reads only `credentials`, `shared`,
+`repeaterID`, `wsProtocols` and `showDotCursor` from the options object, so
+they have to be assigned after `new RFB(...)` or they are silently ignored.
+
+The touch layer calls `preventDefault()` on `touchstart`, `touchmove` and
+`touchend` so the browser does not scroll or zoom the page itself. Every one of
+those handlers must let events on a `button` or `.panel` through untouched:
+cancelling `touchend` suppresses the browser's compatibility `click`, so a
+button inside the stage would otherwise never fire. That is invisible to a test
+that calls `element.click()` directly - it needs real touch input to show up.
 
 ## JS dialogs and the desktop screenshot
 
