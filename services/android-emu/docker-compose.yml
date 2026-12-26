@@ -1,0 +1,106 @@
+name: android-emu
+
+services:
+  emulator:
+    image: budtmo/docker-android:emulator_14.0
+    container_name: android-emu
+    restart: "no"
+
+    # --- hardware acceleration ---
+    # KVM is mandatory. Host GID for /dev/kvm is 991 (kvm), render=990, video=44.
+    # The image runs as uid 1300 / gid 1301 (androidusr), which is NOT in those groups
+    # inside the container, so pass the host GIDs explicitly with group_add.
+    devices:
+      - /dev/kvm
+    group_add:
+      - "991"   # host kvm group  -> /dev/kvm (crw-rw---- root:kvm)
+      - "990"   # host render group -> /dev/dri/renderD128
+      - "44"    # host video group  -> /dev/dri/card*
+
+    # --- ports (host -> container) ---
+    # 5555/5554 are NOT usable: open-webui already publishes host 5555.
+    # 5900/5901 are taken by the host x11vnc. 6080 was free -> used for noVNC.
+    ports:
+      - "127.0.0.1:6080:6080"   # noVNC web UI (http://127.0.0.1:6080)
+      - "127.0.0.1:5575:5555"   # adb connect  (container adb port, remapped)
+      - "127.0.0.1:5574:5554"   # emulator console (container 5554, remapped)
+
+    environment:
+      # ---- privacy: this project phones home by default. Turn it off. ----
+      USER_BEHAVIOR_ANALYTICS: "false"
+
+      EMULATOR_DEVICE: "Nexus 5"
+      WEB_VNC: "true"
+      WEB_LOG: "false"
+
+      # -memory 4096 DOES work (verified 2026-12-26): after boot hardware-qemu.ini
+      # reads hw.ramSize = 4096 and guest /proc/meminfo MemTotal is 4016524 kB
+      # (was 2534552 kB at the 2048 default). config.ini still says 2048 — the
+      # emulator regenerates hardware-qemu.ini from the device profile on every
+      # boot and that file wins, so reading config.ini alone misleads.
+      # Earlier note claiming "-memory is ignored" was wrong: mem_limit was 3g
+      # back then, so qemu asking for 4 GiB was OOM-killed and it looked like the
+      # flag did nothing. With the cap raised to 5g the flag takes effect.
+      # Samsung Galaxy S10 also hardcodes hw.ramSize=4096 but is kept off: it is
+      # 1440x3040 and needs far more host RAM than this box has.
+      # Stock RAM per profile: Nexus 5=2048, Nexus 4=1907, Nexus 7=1024,
+      # Nexus One=512, Nexus S=343. Nexus 5 = best screen (1080x1920) that fits.
+      EMULATOR_ADDITIONAL_ARGS: "-no-audio -no-metrics -no-snapshot-save -memory 4096"
+
+      # keep the data partition small; default 550m, we allow a bit more for app installs
+      EMULATOR_DATA_PARTITION: "2048m"
+
+      # software GL: no GPU on this host is passed through, and EMULATOR_GPU=host
+      # would add -no-window, which breaks noVNC/screencap visibility.
+      EMULATOR_GPU: "software"
+
+      DEVICE_INTERVAL_WAITING: "2"
+
+    # --- resource caps ---
+    # Host is memory-tight (14 GiB total, already swapping), so this container is
+    # start-on-demand: restart "no" means it does not come up with the host, and
+    # it must be `docker compose down`'d after use. Measured ~2.4 GiB after boot
+    # with the 4 GB guest. The 5g cap is headroom, not steady-state use.
+    mem_limit: 5g
+    memswap_limit: 6g
+    cpus: 2.0
+    pids_limit: 512
+
+    # writable layer cap; note overlayfs on this host did NOT enforce
+    # --storage-opt size in testing, so treat it as advisory only.
+    # storage_opt:
+    #   size: "4G"
+
+    volumes:
+      # persist AVD + adb keys across restarts (otherwise the device is wiped)
+      - android-emu-data:/home/androidusr
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD-SHELL", "adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d \"\\r\\n\" | grep -qx 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 180s
+
+volumes:
+  android-emu-data:
+    name: android-emu-data
+
+networks:
+  default:
+    name: android-emu_default
+    # qemu opens its modem chardev on host ::1 and uses AI_ADDRCONFIG. On a
+    # bridge without IPv6 that resolution fails ("address resolution failed for
+    # ::1:37425: Name or service not known") and qemu exits immediately.
+    # Verified: AI_ADDRCONFIG on ::1 FAILS on the default bridge, OK with --ipv6.
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 172.31.77.0/24
+        - subnet: fd00:dead:beef:77::/64
