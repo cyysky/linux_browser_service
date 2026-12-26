@@ -51,6 +51,16 @@
   #screen { position: relative; min-width: 100%; min-height: 100%; }
   #screen canvas { display: block; touch-action: none; }
 
+  /* Scroll-range spacer for the soft keyboard. syncKeyboardInset() owns its
+     height, which is 0 unless a keyboard is covering part of #stage.
+     It is an element and NOT padding-bottom on #stage on purpose: with
+     box-sizing:border-box, padding would shrink #stage's content box as well
+     as extend scrollHeight, so maxScrollTop would grow by roughly twice the
+     keyboard height while the visible area shrank - and the absolutely
+     positioned children below (#kbd, #cursor, .panel), whose containing block
+     is #stage's padding box, would move with it. */
+  #kbdSpacer { display: block; height: 0; pointer-events: none; }
+
   /* ---- top bar ------------------------------------------------------- */
   #bar {
     display: flex; align-items: center; gap: 8px;
@@ -164,6 +174,7 @@
 
 <div id="stage">
   <div id="screen"></div>
+  <div id="kbdSpacer" aria-hidden="true"></div>
   <div id="cursor" hidden></div>
   <button id="kbd" aria-pressed="false" title="Show keyboard" aria-label="Show keyboard">⌨</button>
 
@@ -415,6 +426,49 @@ function onImeInput(e) {
   // an empty field gives a backspace nothing to delete.
   if (newLen > IME_SENTINEL.length * 3 || newLen < 1) imeReset();
   else imeLast = now;
+}
+
+// ---------------------------------------------------------------------------
+// Soft keyboard inset.
+//
+// Android Chrome's default interactive-widget=resizes-visual shrinks the VISUAL
+// viewport only: body{height:100dvh} and therefore #stage keep their full
+// layout height while the bottom of #stage sits behind the keyboard.
+// #stage.scrollTop is clamped to scrollHeight - clientHeight, so the bottom of
+// #screen could never be lifted to the keyboard's top edge - whatever was being
+// typed down there stayed hidden while the keyboard was up.
+//
+// The visual viewport is exactly the part of the layout viewport still visible
+// above the keyboard, so its bottom edge (offsetTop + height) is the keyboard's
+// top edge in client coordinates, and the slice of #stage behind the keyboard is
+// stageBottom - (offsetTop + height). #kbdSpacer gets exactly that height, which
+// extends maxScrollTop by exactly that much and leaves clientHeight alone, so
+// #screen's bottom edge can be brought up to the keyboard's top edge.
+//
+// Note this is the part of the KEYBOARD THAT COVERS #STAGE, not the whole
+// keyboard height: the keyboard also covers #tools, which is not part of the
+// scrollable area and needs no extra range.
+//
+// visualViewport.scale is the browser's own pinch zoom, which this page never
+// uses (it zooms by resizing #screen). A zoomed visual viewport is smaller than
+// the layout viewport with no keyboard at all, so anything other than scale 1
+// is treated as "no keyboard" instead of being guessed at.
+// ---------------------------------------------------------------------------
+function syncKeyboardInset() {
+  const spacer = $("kbdSpacer");
+  if (!spacer) return;
+  const vv = window.visualViewport;
+  let inset = 0;
+  if (vv && Math.abs((vv.scale || 1) - 1) < 0.01) {
+    const stage = $("stage");
+    const keyboardTop = vv.offsetTop + vv.height;
+    inset = Math.min(stage.clientHeight,
+                     Math.max(0, stage.getBoundingClientRect().bottom - keyboardTop));
+  }
+  inset = Math.round(inset);
+  // Only write when it changes: with no keyboard up this never touches style at
+  // all, so the no-keyboard layout is byte-identical to before.
+  if (spacer.offsetHeight !== inset) spacer.style.height = inset + "px";
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,8 +1124,18 @@ document.addEventListener("mousedown", (e) => {
   if (e.target.closest("button")) e.preventDefault();
 });
 
-window.addEventListener("resize", updateCursor);
-window.visualViewport?.addEventListener("resize", updateCursor);
+// The keyboard inset changes #stage's scroll range, and the cursor is glued to
+// the canvas in client coordinates, so both have to run on every viewport
+// change: resize for the keyboard opening and closing, scroll for the browser
+// sliding the visual viewport to reveal the focused #ime.
+function onViewportChange() {
+  syncKeyboardInset();
+  updateCursor();
+}
+window.addEventListener("resize", onViewportChange);
+window.visualViewport?.addEventListener("resize", onViewportChange);
+window.visualViewport?.addEventListener("scroll", onViewportChange);
+syncKeyboardInset();
 
 // Never leave a modifier stuck down across a disconnect.
 window.addEventListener("pagehide", releaseAllKeys);
