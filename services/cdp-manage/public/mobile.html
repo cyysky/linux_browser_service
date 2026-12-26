@@ -202,7 +202,7 @@
       <b>Two-finger tap</b> — right click<br>
       <b>Double-tap then drag</b> — press and drag starting from the first tap<br>
       <b>Pinch</b> — zoom the view<br>
-      <b>Two-finger scroll</b> — mouse wheel<br>
+      <b>Scroll</b> (toolbar) — drag up/down to send the mouse wheel<br>
       <b>Pan</b> (toolbar) — drag to move the view; zoom in first<br>
       <b>Home</b> (toolbar) — reset zoom back to fit<br>
       <b>⌨</b> — phone keyboard, including Chinese input
@@ -345,10 +345,20 @@ function doubleClick(pos) {
   setTimeout(() => click(pos, LEFT), 90);
 }
 
+// One wheel notch = a press with the wheel bit set, then a release. The old
+// loop scheduled every press immediately and every release at +20 ms, so a
+// burst of notches arrived as N presses stacked before a single release - the
+// remote sees one scroll, not N. Stagger each notch instead.
+//
+// Direction: the content follows the finger, so dragging DOWN scrolls the page
+// UP. clientY grows downward => dy > 0 (finger down) is WHEEL_UP, dy < 0 is
+// WHEEL_DOWN. The old code had this backwards.
 function wheel(pos, notches) {
-  for (let i = 0; i < Math.abs(notches); i++) {
-    button(pos, notches > 0 ? WHEEL_DOWN : WHEEL_UP);
-    setTimeout(() => button(pos, 0), 20);
+  const n = Math.abs(notches);
+  const mask = notches > 0 ? WHEEL_UP : WHEEL_DOWN;
+  for (let i = 0; i < n; i++) {
+    setTimeout(() => button(pos, mask), i * 40);
+    setTimeout(() => button(pos, 0), i * 40 + 20);
   }
 }
 
@@ -757,15 +767,21 @@ stage.addEventListener("touchmove", (e) => {
   if (t.identifier !== touch.id) return;
 
   const travelled = Math.hypot(t.clientX - touch.startX, t.clientY - touch.startY);
+
+  // `dy` must be measured against the PREVIOUS position: touch.lastY is about
+  // to be overwritten with the current one. Reading the difference after the
+  // assignment made dy always 0, so no wheel notch was ever sent. Scroll mode
+  // had never worked since the first commit.
+  const dy = t.clientY - touch.lastY;
   touch.lastX = t.clientX;
   touch.lastY = t.clientY;
 
   if (!touch.moved && travelled > MOVE_THRESHOLD && !touch.longpress) {
     touch.moved = true;
     cancelLongpress();
-    // Pan scrolls the view, so it must not press the remote button. Every other
-    // mode starts a left-button drag here.
-    if (!panMode) {
+    // Pan scrolls the view and scroll sends wheel notches: neither operates the
+    // remote pointer, so neither may press the button.
+    if (!panMode && !scrollMode) {
       // A drag is a left-button press that stays held. If this touch was the
       // second of a double tap, the first click already went out on the previous
       // tap, so pressing here completes the double click and starts the drag.
@@ -785,7 +801,6 @@ stage.addEventListener("touchmove", (e) => {
       touch.prevY = t.clientY;
       updateCursor();
     } else if (scrollMode) {
-      const dy = t.clientY - touch.lastY;
       touch.acc = (touch.acc || 0) + dy;
       const notches = Math.trunc(touch.acc / WHEEL_STEP);
       if (notches) {
@@ -835,8 +850,8 @@ function endTouch(e) {
     // The right click already fired on the timer.
     $("cursor").classList.remove("right");
   } else if (touch.moved) {
-    // Pan never pressed a button, so there is nothing to release.
-    if (!panMode) button(pos, 0);
+    // Pan and scroll never pressed a button, so there is nothing to release.
+    if (!panMode && !scrollMode) button(pos, 0);
     $("cursor").classList.remove("down");
   } else if (panMode) {
     // A tap while panning must not click through to the remote desktop: the
