@@ -1041,6 +1041,25 @@ $("full").addEventListener("click", () => {
 // outside the canvas, and from opening a context menu on a long press.
 document.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
 document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// Toolbar buttons must never take focus.
+//
+// On Android, focusing any element other than #ime dismisses the soft
+// keyboard, and #ime's blur handler then flips imeOpen off. Measured: tapping
+// #panBtn / #scrollBtn / #modeMove / #homeBtn / #keysBtn / #helpBtn / #lclick
+// each moved document.activeElement to the button and fired one blur on #ime,
+// so the keyboard went away and there was no way to type and navigate at the
+// same time (e.g. pan to the caret while composing text).
+//
+// preventDefault() on mousedown cancels the default action of mousedown, which
+// is the focus change, but does NOT cancel the click. On touch, Android Chrome
+// fires this compatibility mousedown after touchend, so it covers taps too.
+// Touching the buttons is untouched: #tools is outside #stage, so the stage
+// touch handlers never preventDefault there and the click still arrives.
+document.addEventListener("mousedown", (e) => {
+  if (e.target.closest("button")) e.preventDefault();
+});
+
 window.addEventListener("resize", updateCursor);
 window.visualViewport?.addEventListener("resize", updateCursor);
 
